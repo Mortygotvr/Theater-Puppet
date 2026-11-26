@@ -384,12 +384,35 @@ impl Rig {
     }
 
     /// Shape keys driven from outside: each (layer, key) replaces the one
-    /// before it; None lets it go
-    pub fn drive_shapes(&mut self, requests: Vec<(usize, String, Option<crate::remote::Drive>)>) {
-        for (layer, key, drive) in requests {
-            self.overrides.retain(|o| !(o.layer == layer && o.key.eq_ignore_ascii_case(&key)));
-            if let Some(drive) = drive {
-                self.overrides.push(crate::remote::Override { layer, key, drive, time: 0.0 });
+    /// before it; None lets it go. Each over its fade seconds: coming in
+    /// from as much as the one it replaces showed, going out to the key's own
+    pub fn drive_shapes(&mut self, requests: Vec<(usize, String, Option<crate::remote::Drive>, f32)>) {
+        for (layer, key, drive, fade) in requests {
+            let same = |o: &crate::remote::Override| o.layer == layer && o.key.eq_ignore_ascii_case(&key);
+            match drive {
+                Some(drive) => {
+                    // The one before: its value now, the new one starting there
+                    let before = self.overrides.iter().find(|o| same(o)).map(|o| (o.value(), o.weight()));
+                    self.overrides.retain(|o| !same(o));
+                    let from = match before {
+                        Some((Some(v), w)) if fade > 0.0 => {
+                            // Gliding between two values: the old one held
+                            // under the new one as it comes in
+                            let mut under = crate::remote::Override::new(layer, key.clone(), crate::remote::Drive::Hold(v), 0.0, w);
+                            under.going = Some((0.0, fade));
+                            self.overrides.push(under);
+                            0.0
+                        }
+                        _ => 0.0,
+                    };
+                    self.overrides.push(crate::remote::Override::new(layer, key, drive, fade, if fade > 0.0 { from } else { 1.0 }));
+                }
+                None if fade > 0.0 => {
+                    for o in self.overrides.iter_mut().filter(|o| same(o) && o.going.is_none()) {
+                        o.going = Some((o.time, fade));
+                    }
+                }
+                None => self.overrides.retain(|o| !same(o)),
             }
         }
     }
@@ -401,6 +424,8 @@ impl Rig {
             o.time += dt;
         }
         let hide = &mut self.hide;
+        // Faded out: gone
+        self.overrides.retain(|o| !o.gone());
         self.overrides.retain(|o| {
             let going = o.value().is_none();
             if let (true, crate::remote::Drive::Once { hide_at_end: true, fade, .. }) = (going, o.drive) {
@@ -744,8 +769,9 @@ impl Rig {
 /// The shape keys driven on layer `layer` (its model `model`) over `morph`
 fn apply_overrides(model: &Model, overrides: &[crate::remote::Override], layer: usize, morph: &mut [f32]) {
     for o in overrides.iter().filter(|o| o.layer == layer) {
+        // Over the key's own value by its weight (fading in or out)
         if let (Some(m), Some(v)) = (model.morph(&o.key), o.value()) {
-            morph[m] = v;
+            morph[m] += (v - morph[m]) * o.weight();
         }
     }
 }
@@ -1177,7 +1203,7 @@ mod tests {
         let jaw = rig.arkit[tracking::arkit_index("jawOpen").unwrap()].unwrap();
         let key = rig.model.morph_names[jaw].clone();
         // On, on the avatar only; ping-pong on the extra GLB
-        rig.drive_shapes(vec![(0, key.clone(), Some(Drive::Hold(0.8))), (1, key.clone(), Some(Drive::PingPong { top: 1.0, period: 1.0 }))]);
+        rig.drive_shapes(vec![(0, key.clone(), Some(Drive::Hold(0.8)), 0.0), (1, key.clone(), Some(Drive::PingPong { top: 1.0, period: 1.0 }), 0.0)]);
         for _ in 0..30 {
             rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
         }
@@ -1185,11 +1211,36 @@ mod tests {
         let f = rig.followers[0].model.morph(&key).unwrap();
         assert!((rig.followers[0].morph[f] - 1.0).abs() < 0.05, "half a period in: {}", rig.followers[0].morph[f]);
         // Off: back to what tracking gives (nothing)
-        rig.drive_shapes(vec![(0, key.clone(), None)]);
+        rig.drive_shapes(vec![(0, key.clone(), None, 0.0)]);
         rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
         assert_eq!(rig.morph[jaw], 0.0);
+        // Faded: in over a second (half way at half a second), then from 0.8
+        // gliding to 0.2 (no dip), then out to nothing
+        let frames = |rig: &mut Rig, n: usize| {
+            for _ in 0..n {
+                rig.step_with(0.01, still(), &Snapshot::default(), &config);
+            }
+        };
+        rig.drive_shapes(vec![(0, key.clone(), Some(Drive::Hold(0.8)), 1.0)]);
+        frames(&mut rig, 50);
+        assert!((rig.morph[jaw] - 0.4).abs() < 0.03, "half faded in: {}", rig.morph[jaw]);
+        frames(&mut rig, 60);
+        assert!((rig.morph[jaw] - 0.8).abs() < 1e-4);
+        rig.drive_shapes(vec![(0, key.clone(), Some(Drive::Hold(0.2)), 1.0)]);
+        frames(&mut rig, 1);
+        assert!((rig.morph[jaw] - 0.8).abs() < 0.02, "starts where it was: {}", rig.morph[jaw]);
+        frames(&mut rig, 49);
+        assert!(rig.morph[jaw] > 0.2 && rig.morph[jaw] < 0.8, "on the way: {}", rig.morph[jaw]);
+        frames(&mut rig, 60);
+        assert!((rig.morph[jaw] - 0.2).abs() < 1e-4);
+        rig.drive_shapes(vec![(0, key.clone(), None, 1.0)]);
+        frames(&mut rig, 50);
+        assert!((rig.morph[jaw] - 0.1).abs() < 0.03, "half faded out: {}", rig.morph[jaw]);
+        frames(&mut rig, 60);
+        assert_eq!(rig.morph[jaw], 0.0);
+        assert!(rig.overrides.iter().all(|o| o.layer != 0), "faded out: gone");
         // Once, up, half a second, then its GLB hidden
-        rig.drive_shapes(vec![(1, key.clone(), Some(Drive::Once { from: 0.0, to: 1.0, duration: 0.5, shape: Shape::Up, hide_at_end: true, fade: 0.3 }))]);
+        rig.drive_shapes(vec![(1, key.clone(), Some(Drive::Once { from: 0.0, to: 1.0, duration: 0.5, shape: Shape::Up, hide_at_end: true, fade: 0.3 }), 0.0)]);
         for _ in 0..15 {
             rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
         }

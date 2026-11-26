@@ -189,8 +189,8 @@
                 { value: "toggle", label: "Toggle" }
             ] },
             { id: "fade", label: "Crossfade (seconds; 0 = at once)", type: "number", default: 0 },
-            { id: "key", label: "Shape key with it (held while the tile shows; empty: none)", type: "text", default: "" },
-            { id: "key_value", label: "That shape key's strength 0–1", type: "number", default: 1 },
+            { id: "key", label: "Shape keys with it, fading with the crossfade (one, or several: Blush, Fcl_MTH_A=0.5; empty: none)", type: "text", default: "" },
+            { id: "key_value", label: "Strength 0–1 of those without their own (=0.5)", type: "number", default: 1 },
             TIMER
         ]
     }, MODULE_ID);

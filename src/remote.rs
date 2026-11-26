@@ -32,8 +32,10 @@
 //! `glb`, `group`, `shape_anim` (its show and hide) and `tile` take `fade`
 //! (seconds, 0 at once): a GLB dissolves in or out, a tile crossfades.
 //!
-//! `tile` can also hold a shape key while it shows: `key` (one of that GLB's)
-//! and `key_value` (0–1, 1 if not given); it's let go when the tile goes.
+//! `tile` can also hold shape keys while it shows: `keys` [{key, value}]
+//! (or {name: value}), or `key` (one of that GLB's, or several: "Blush,
+//! Fcl_MTH_A=0.5") and `key_value` (0–1, 1 if not given). They fade in and
+//! out with its crossfade, and are let go when the tile goes.
 //!
 //! Every action but `shape_anim` and `list` takes `timer` (seconds, 0 or
 //! none: it stays): when it runs out, what the command changed goes back to
@@ -99,9 +101,38 @@ pub struct Override {
     pub drive: Drive,
     /// Seconds since it began
     pub time: f32,
+    /// Over how long it comes in (0 at once), from how much of it showed
+    /// already (one it replaced, mid-way)
+    pub fade_in: f32,
+    pub from_weight: f32,
+    /// Going: since when (its `time`) and over how long
+    pub going: Option<(f32, f32)>,
 }
 
 impl Override {
+    /// Driven `drive`, coming in over `fade_in` seconds from `from_weight`
+    pub fn new(layer: usize, key: String, drive: Drive, fade_in: f32, from_weight: f32) -> Self {
+        Override { layer, key, drive, time: 0.0, fade_in, from_weight, going: None }
+    }
+
+    /// How much of it shows over the key's own value (0–1): coming in, then
+    /// going
+    pub fn weight(&self) -> f32 {
+        let k = if self.fade_in > 0.0 { (self.time / self.fade_in).clamp(0.0, 1.0) } else { 1.0 };
+        let coming = self.from_weight + (1.0 - self.from_weight) * k;
+        let left = match self.going {
+            Some((since, secs)) if secs > 0.0 => (1.0 - (self.time - since) / secs).clamp(0.0, 1.0),
+            Some(_) => 0.0,
+            None => 1.0,
+        };
+        coming * left
+    }
+
+    /// Gone: let go, and faded out
+    pub fn gone(&self) -> bool {
+        self.going.is_some() && self.weight() <= 0.0
+    }
+
     /// Its value now; None once a `Once` has ended
     pub fn value(&self) -> Option<f32> {
         Some(match self.drive {
@@ -150,8 +181,9 @@ pub struct ActiveTile {
     pub weight: f32,
     /// A grid's columns, rows and cell
     pub grid: Option<(u32, u32, u32)>,
-    /// A shape key held while it shows, and its value
-    pub key: Option<(String, f32)>,
+    /// The shape keys held while it shows, each with its value (they fade
+    /// in and out with its crossfade)
+    pub keys: Vec<(String, f32)>,
 }
 
 /// How a timed command is undone
@@ -241,8 +273,9 @@ pub fn showing(shown: &[bool], groups: &[String], slot: usize, on: bool) -> Vec<
 #[derive(Default)]
 pub struct Remote {
     pub animation: crate::animation::Control,
-    /// Shape key requests (layer, key, Some(drive) or None: let go), taken by the rig
-    pub shapes: Vec<(usize, String, Option<Drive>)>,
+    /// Shape key requests (layer, key, Some(drive) or None: let go, and the
+    /// seconds it fades in or out over; 0 at once), taken by the rig
+    pub shapes: Vec<(usize, String, Option<Drive>, f32)>,
     /// Hidden GLBs, by layer (missing: shown): from `shown` and `groups`
     pub hidden: Vec<bool>,
     /// Each slot's Show setting, and its group ("" none): the source's settings
@@ -360,21 +393,25 @@ impl Remote {
     }
 
     /// The tiles on `materials` of `layer` replaced by `add` (with their
-    /// crossfade): the keys of the ones going are let go, theirs held
+    /// crossfade): the keys of the ones going are let go, theirs held, all
+    /// over the crossfade (a key both have glides from one value to the other)
     fn put_tiles(&mut self, layer: usize, materials: &[usize], add: Vec<ActiveTile>, fade: f32) {
         for &m in materials {
             self.tile_fade.retain(|(k, _)| *k != (layer, m));
             self.tile_fade.push(((layer, m), fade));
         }
         let (gone, keep): (Vec<ActiveTile>, Vec<ActiveTile>) = std::mem::take(&mut self.tiles).into_iter().partition(|t| t.layer == layer && t.binds.iter().any(|(m, _)| materials.contains(m)));
+        let coming = |l: usize, key: &str| add.iter().any(|t| t.layer == l && t.keys.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)));
         for t in &gone {
-            if let Some((key, _)) = &t.key {
-                self.shapes.push((t.layer, key.clone(), None));
+            for (key, _) in &t.keys {
+                if !coming(t.layer, key) {
+                    self.shapes.push((t.layer, key.clone(), None, fade));
+                }
             }
         }
         for t in &add {
-            if let Some((key, v)) = &t.key {
-                self.shapes.push((t.layer, key.clone(), Some(Drive::Hold(*v))));
+            for (key, v) in &t.keys {
+                self.shapes.push((t.layer, key.clone(), Some(Drive::Hold(*v)), fade));
             }
         }
         self.tiles = keep;
@@ -492,6 +529,45 @@ fn flag(args: &Value, key: &str) -> bool {
         Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) != 0.0,
         _ => false,
     }
+}
+
+/// A tile command's shape keys, each with its value (0–1): `keys` as
+/// [{key, value}] or {name: value}, and `key` as "Blush" or several,
+/// "Blush, Fcl_MTH_A=0.5" (`key_value` the value of those without one, 1
+/// if not given)
+fn tile_keys(args: &Value) -> Vec<(String, f32)> {
+    let clamp = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+    let value_of = |v: Option<&Value>| v.and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).map_or(1.0, |v| clamp(v as f32));
+    let mut out = Vec::new();
+    match args.get("keys") {
+        Some(Value::Array(a)) => {
+            for k in a {
+                let name = k.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !name.is_empty() {
+                    out.push((name.to_string(), value_of(k.get("value"))));
+                }
+            }
+        }
+        Some(Value::Object(m)) => {
+            for (name, v) in m {
+                if !name.trim().is_empty() {
+                    out.push((name.trim().to_string(), value_of(Some(v))));
+                }
+            }
+        }
+        _ => {}
+    }
+    let default = number(args, "key_value", 1.0, 0.0, 1.0);
+    for part in args.get("key").and_then(|v| v.as_str()).unwrap_or("").split(',') {
+        let (name, value) = match part.split_once('=') {
+            Some((n, v)) => (n.trim(), v.trim().parse::<f32>().map_or(default, clamp)),
+            None => (part.trim(), default),
+        };
+        if !name.is_empty() {
+            out.push((name.to_string(), value));
+        }
+    }
+    out
 }
 
 /// What `args` asks of one Puppet (`source`, its OBS source), done
@@ -621,7 +697,7 @@ fn ask(args: &Value, source: Ptr, remote: &Shared, shown: &mut Option<Vec<bool>>
             if action == "shape" && drive.is_some() {
                 *undo = Some((format!("shape {layer} {}", key.to_ascii_lowercase()), Undo::Args(json!({ "action": "shape", "glb": layer, "key": key, "state": "off" }))));
             }
-            r.shapes.push((layer, key, drive));
+            r.shapes.push((layer, key, drive, 0.0));
         }
         // A timer's undo of `glb` / `group`: the Show settings as they were
         "shown" => {
@@ -664,7 +740,7 @@ fn ask(args: &Value, source: Ptr, remote: &Shared, shown: &mut Option<Vec<bool>>
             }
             let mut tile = if !name.is_empty() {
                 let t = glb.tiles.iter().find(|t| t.name.eq_ignore_ascii_case(&name)).ok_or_else(|| format!("GLB {layer} has no tile \"{name}\""))?;
-                ActiveTile { layer, name: t.name.clone(), binds: t.binds.clone(), weight, grid: None, key: None }
+                ActiveTile { layer, name: t.name.clone(), binds: t.binds.clone(), weight, grid: None, keys: Vec::new() }
             } else {
                 let mat_name = text("material");
                 let material = glb.materials.iter().position(|m| m.eq_ignore_ascii_case(&mat_name)).ok_or_else(|| format!("GLB {layer} has no material \"{mat_name}\""))?;
@@ -677,13 +753,13 @@ fn ask(args: &Value, source: Ptr, remote: &Shared, shown: &mut Option<Vec<bool>>
                     "random" => (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) / 7) % (columns * rows),
                     _ => number(args, "cell", 0.0, 0.0, 1_000_000.0).round() as u32,
                 } % (columns * rows);
-                ActiveTile { layer, name: String::new(), binds: vec![(material, grid_cell(columns, rows, cell))], weight, grid: Some((columns, rows, cell)), key: None }
+                ActiveTile { layer, name: String::new(), binds: vec![(material, grid_cell(columns, rows, cell))], weight, grid: Some((columns, rows, cell)), keys: Vec::new() }
             };
-            // A shape key held with it
-            let key = text("key");
-            if !key.is_empty() {
+            // The shape keys held with it
+            for (key, value) in tile_keys(args) {
                 let found = glb.keys.iter().find(|k| k.eq_ignore_ascii_case(&key)).ok_or_else(|| format!("GLB {layer} has no shape key \"{key}\""))?;
-                tile.key = Some((found.clone(), number(args, "key_value", 1.0, 0.0, 1.0)));
+                tile.keys.retain(|(k, _)| k != found);
+                tile.keys.push((found.clone(), value));
             }
             let mut materials: Vec<usize> = tile.binds.iter().map(|(m, _)| *m).collect();
             materials.sort();
@@ -1009,7 +1085,7 @@ mod tests {
     }
 
     fn at(drive: Drive, time: f32) -> Option<f32> {
-        Override { layer: 0, key: "k".into(), drive, time }.value()
+        Override { time, ..Override::new(0, "k".into(), drive, 0.0, 1.0) }.value()
     }
 
     #[test]
@@ -1084,7 +1160,7 @@ mod tests {
         assert_eq!(grid_cell(4, 2, 5), [0.25, 0.5, 0.25, 0.5]);
         assert_eq!(grid_cell(3, 3, 9), grid_cell(3, 3, 0));
         let base = crate::model::UV_IDENTITY;
-        let t = |weight| ActiveTile { layer: 0, name: "x".into(), binds: vec![(2, [0.5, 0.5, 0.5, 0.0])], weight, grid: None, key: None };
+        let t = |weight| ActiveTile { layer: 0, name: "x".into(), binds: vec![(2, [0.5, 0.5, 0.5, 0.0])], weight, grid: None, keys: Vec::new() };
         assert_eq!(tiled(base, &[t(1.0)], 0, 2), Some([0.5, 0.5, 0.5, 0.0]));
         assert_eq!(tiled(base, &[t(0.5)], 0, 2), Some([0.75, 0.75, 0.25, 0.0]));
         assert_eq!(tiled(base, &[t(1.0)], 0, 1), None);
@@ -1130,7 +1206,7 @@ mod tests {
         {
             let mut r = remote.lock().unwrap();
             assert_eq!(r.tiles.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Blue"]);
-            assert_eq!(std::mem::take(&mut r.shapes), vec![(0, "Blush".to_string(), Some(Drive::Hold(0.6)))]);
+            assert_eq!(std::mem::take(&mut r.shapes), vec![(0, "Blush".to_string(), Some(Drive::Hold(0.6)), 0.0)]);
         }
         apply_at(&blue, source, &remote, at(4.0)).unwrap();
         assert_eq!(remote.lock().unwrap().timers.len(), 1);
@@ -1142,8 +1218,44 @@ mod tests {
         run_due_at(source, &remote, at(9.5));
         let r = remote.lock().unwrap();
         assert_eq!(r.tiles.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Red"]);
-        assert_eq!(r.shapes, vec![(0, "Blush".to_string(), None)]);
+        assert_eq!(r.shapes, vec![(0, "Blush".to_string(), None, 0.0)]);
         assert!(r.timers.is_empty());
+    }
+
+    #[test]
+    fn a_tile_holds_several_keys_faded_with_its_crossfade() {
+        let tile = |n: &str| crate::model::Tile { name: n.into(), set: "eyes".into(), order: 0, binds: vec![(0, [0.5, 0.5, 0.0, 0.0])] };
+        let remote: Shared = Arc::new(Mutex::new(Remote {
+            glbs: vec![GlbInfo { model: None, name: "A".into(), keys: vec!["Blush".into(), "Fcl_MTH_A".into(), "Tears".into()], materials: vec!["Skin".into()], tiles: vec![tile("Red"), tile("Blue")] }],
+            ..Default::default()
+        }));
+        let go = |args: Value| apply_at(&args, std::ptr::null_mut(), &remote, Instant::now()).unwrap();
+        let take = || std::mem::take(&mut remote.lock().unwrap().shapes);
+        // Each form: a list, a map, and a text of several
+        go(json!({ "action": "tile", "name": "Red", "fade": 0.5, "keys": [{ "key": "blush", "value": 0.6 }, { "key": "Tears" }] }));
+        assert_eq!(take(), vec![(0, "Blush".to_string(), Some(Drive::Hold(0.6)), 0.5), (0, "Tears".to_string(), Some(Drive::Hold(1.0)), 0.5)]);
+        // Blue with Blush too: Blush glides (no let go), Tears fades out, the mouth in
+        go(json!({ "action": "tile", "name": "Blue", "fade": 0.5, "key": "Blush=0.3, fcl_mth_a" }));
+        assert_eq!(
+            take(),
+            vec![(0, "Tears".to_string(), None, 0.5), (0, "Blush".to_string(), Some(Drive::Hold(0.3)), 0.5), (0, "Fcl_MTH_A".to_string(), Some(Drive::Hold(1.0)), 0.5)]
+        );
+        go(json!({ "action": "tile", "name": "Red", "keys": { "Tears": 0.25 } }));
+        assert_eq!(take(), vec![(0, "Blush".to_string(), None, 0.0), (0, "Fcl_MTH_A".to_string(), None, 0.0), (0, "Tears".to_string(), Some(Drive::Hold(0.25)), 0.0)]);
+    }
+
+    #[test]
+    fn a_driven_key_fades_in_and_out() {
+        let mut o = Override::new(0, "k".into(), Drive::Hold(1.0), 1.0, 0.0);
+        o.time = 0.25;
+        assert!((o.weight() - 0.25).abs() < 1e-6);
+        o.time = 2.0;
+        assert_eq!(o.weight(), 1.0);
+        o.going = Some((2.0, 0.5));
+        o.time = 2.25;
+        assert!((o.weight() - 0.5).abs() < 1e-6 && !o.gone());
+        o.time = 2.5;
+        assert!(o.gone());
     }
 
     #[test]
@@ -1180,7 +1292,7 @@ mod tests {
         apply_at(&json!({ "action": "shape", "key": "Fcl_MTH_A", "timer": "2" }), std::ptr::null_mut(), &remote, start).unwrap();
         remote.lock().unwrap().shapes.clear();
         run_due_at(std::ptr::null_mut(), &remote, start + Duration::from_secs(3));
-        assert_eq!(remote.lock().unwrap().shapes, vec![(0, "Fcl_MTH_A".to_string(), None)]);
+        assert_eq!(remote.lock().unwrap().shapes, vec![(0, "Fcl_MTH_A".to_string(), None, 0.0)]);
     }
 
     #[test]

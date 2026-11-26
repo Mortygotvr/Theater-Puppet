@@ -335,6 +335,12 @@ what went wrong) and it comes off the list.
       source: its own GLBs, tiles (pictures) and shape keys show, and firing
       it changes that Puppet's tile. A source name not found now says so
       instead of showing the first Puppet's lists.
+- [ ] Tile redeem with several shape keys (Scene form: "➕ Shape key", each
+      with its strength; an old redeem's single key shows as the first) and
+      a Crossfade: the keys fade in with the texture, and out when it goes
+      or its timer runs out. Tile to tile sharing a key: it glides from one
+      strength to the other, no dip. Control Panel's form: "Blush,
+      Fcl_MTH_A=0.5" in its key field.
 - [ ] A GLB re-exported from Theater Rig under the same file name: its new
       tiles show in the redeem form (they kept the old file's before).
 - [ ] A new Puppet source starts with the keyboard & mouse as tuned on
