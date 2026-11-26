@@ -144,6 +144,46 @@ pub fn read_tiles(extras: &serde_json::Value, materials: &[Material]) -> Vec<Til
     out
 }
 
+/// `indices`' triangles without the second of any two at the same three
+/// places (`positions`): of such a pair, the one facing away from the
+/// primitive's middle is kept (the outside)
+pub fn back_to_back_dropped(indices: &[u32], positions: &[[f32; 3]], normals: &[[f32; 3]]) -> Vec<u32> {
+    let place = |i: u32| positions.get(i as usize).map(|p| p.map(|c| (c * 100_000.0).round() as i64));
+    let middle = positions.iter().map(|p| Vec3::from(*p)).sum::<Vec3>() / positions.len().max(1) as f32;
+    // How much it faces away from the middle
+    let outward = |t: &[u32]| {
+        let at: Vec3 = (0..3).map(|k| Vec3::from(positions[t[k] as usize])).sum::<Vec3>() / 3.0;
+        let n: Vec3 = (0..3).map(|k| Vec3::from(normals[t[k] as usize])).sum();
+        n.dot(at - middle)
+    };
+    let facing_out = |t: &[u32]| outward(t) > 0.0;
+    let mut kept: std::collections::HashMap<[[i64; 3]; 3], usize> = std::collections::HashMap::new();
+    let mut tris: Vec<Option<[u32; 3]>> = Vec::new();
+    for t in indices.chunks_exact(3) {
+        let (Some(a), Some(b), Some(c)) = (place(t[0]), place(t[1]), place(t[2])) else {
+            tris.push(Some([t[0], t[1], t[2]]));
+            continue;
+        };
+        let mut key = [a, b, c];
+        key.sort();
+        match kept.get(&key) {
+            Some(&k) => {
+                // The outside one stays
+                let first = tris[k].unwrap();
+                if !facing_out(&first) && facing_out(t) {
+                    tris[k] = Some([t[0], t[1], t[2]]);
+                }
+                tris.push(None);
+            }
+            None => {
+                kept.insert(key, tris.len());
+                tris.push(Some([t[0], t[1], t[2]]));
+            }
+        }
+    }
+    tris.into_iter().flatten().flatten().collect()
+}
+
 pub struct Primitive {
     /// At rest (skinned), in the avatar's space
     pub positions: Vec<[f32; 3]>,
@@ -587,6 +627,10 @@ fn load_with(path: &Path, meshes_needed: bool) -> Result<Model, String> {
                 (Some(s), Some((js, ws))) => Binding::Skin { skin: s.index(), positions, normals, joints: js, weights: ws },
                 _ => Binding::Node { node: node.index(), positions, normals },
             };
+            // A face doubled back to back (an outside and an inside at the
+            // same place, as Blender's "double-sided" copies make): one kept,
+            // or both flicker in turn every frame (every face shows both sides)
+            let indices = back_to_back_dropped(&indices, &out_p, &out_n);
             primitives.push(Primitive {
                 positions: out_p,
                 normals: out_n,
@@ -865,6 +909,22 @@ mod tests {
             morphs,
             (vertices * 100 + morphs * 16) as f64 / 1e6
         );
+    }
+
+    #[test]
+    fn a_face_doubled_back_to_back_keeps_its_outside() {
+        // One square's two triangles, outside (normal +z, wound that way),
+        // then the inside copy of the first (normal -z) and its exact double;
+        // the part's middle is behind it (a point at z -1, unused)
+        let p = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.5, 0.5, -7.0]];
+        let n = [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0]];
+        let out = [0, 1, 2, 0, 2, 3];
+        let inside = [4, 6, 5];
+        // The inside first: the outside replaces it
+        let idx: Vec<u32> = inside.iter().chain(&out).chain(&[0, 1, 2]).copied().collect();
+        assert_eq!(back_to_back_dropped(&idx, &p, &n), vec![0, 1, 2, 0, 2, 3]);
+        // Nothing doubled: as it was
+        assert_eq!(back_to_back_dropped(&out, &p, &n), out.to_vec());
     }
 
     #[test]

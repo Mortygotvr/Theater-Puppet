@@ -273,7 +273,17 @@ float4 PSPuppet(VertOut v) : TARGET
 	Surface s;
 	s.albedo = albedo;
 	s.shade = sc * t.rgb;
-	s.normal = mapped_normal(normalize(v.norm), v.wpos, ouv, nmap);
+	// Seen from its back (the inside of a hat, a sheet from behind): lit
+	// as that side. Which side, by the triangle itself, turned to the camera:
+	// a smooth normal grazing a silhouette stays as it is
+	float3 n0 = normalize(v.norm);
+	float3 face = cross(ddx(v.wpos), ddy(v.wpos));
+	float3 to_eye = eye.xyz - v.wpos;
+	if (dot(face, to_eye) < 0.0)
+		face = -face;
+	if (dot(face, face) > 1e-20 && dot(n0, face) < 0.0)
+		n0 = -n0;
+	s.normal = mapped_normal(n0, v.wpos, ouv, nmap);
 	float3 mr = lerp(float3(1.0, 1.0, 1.0), mrmap, saturate(use_mr));
 	s.metallic = saturate(metallic * mr.b);
 	s.roughness = saturate(roughness * mr.g);

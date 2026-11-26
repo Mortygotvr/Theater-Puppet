@@ -339,6 +339,10 @@ what went wrong) and it comes off the list.
       outline draws one whole contour around them, no broken pieces or gaps
       (the outline now pushes along normals averaged per point). Smooth
       meshes look as before.
+- [ ] Havoc's hat (s.465) and tail: no flicker any more (faces doubled
+      back to back: only the outside one is drawn). The inside of the hat
+      and single sheets seen from behind are lit as that side, not dark.
+      Silhouettes of smooth parts look as before.
 - [ ] Tile redeem with several shape keys (Scene form: "➕ Shape key", each
       with its strength; an old redeem's single key shows as the first) and
       a Crossfade: the keys fade in with the texture, and out when it goes
