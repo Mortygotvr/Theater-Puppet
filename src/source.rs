@@ -1499,7 +1499,11 @@ fn sync_remote(puppet: &Puppet, rig: &mut Rig) -> Option<Vec<bool>> {
     }
     // Its GLBs (the avatar first) and colour slots, when they changed
     let models: Vec<&Model> = std::iter::once(&*rig.model).chain(rig.followers.iter().map(|f| &*f.model)).collect();
-    if r.glbs.len() != models.len() || r.glbs.iter().zip(&models).any(|(g, m)| g.name != m.name) {
+    // The models themselves, not their names: another GLB of the same file
+    // name (a re-export, or another folder's) kept the first one's tiles,
+    // keys and materials
+    let loaded = std::iter::once(&rig.model).chain(rig.followers.iter().map(|f| &f.model));
+    if r.glbs.len() != models.len() || r.glbs.iter().zip(loaded).any(|(g, arc)| !g.model.as_ref().is_some_and(|m| Arc::ptr_eq(m, arc))) {
         r.glbs = models
             .iter()
             .zip(std::iter::once(&rig.model).chain(rig.followers.iter().map(|f| &f.model)))

@@ -331,6 +331,12 @@ what went wrong) and it comes off the list.
 - [ ] Moving the mouse moves the avatar's mouse and hand (now through a
       mouse hook: also in a game that holds the cursor); clicks bend the
       index / middle finger. Your own mouse doesn't feel any slower.
+- [ ] Scene's Puppet redeem, Tile: pick Theater Puppet 3 (then 2) as the
+      source: its own GLBs, tiles (pictures) and shape keys show, and firing
+      it changes that Puppet's tile. A source name not found now says so
+      instead of showing the first Puppet's lists.
+- [ ] A GLB re-exported from Theater Rig under the same file name: its new
+      tiles show in the redeem form (they kept the old file's before).
 - [ ] A new Puppet source starts with the keyboard & mouse as tuned on
       Theater Puppet 3 (desk +0.38 / -0.01, hands, tilt -29°, curl -0.54).
 - [ ] Closing OBS normally with lip sync on a microphone: no crash
