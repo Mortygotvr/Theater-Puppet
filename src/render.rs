@@ -361,6 +361,75 @@ struct Mesh {
     /// Its vertices at rest: lowest and highest along x, y, z (a gradient
     /// runs over its colour slot's)
     rest: [[f32; 2]; 3],
+    /// Each vertex's point (the vertices at the same place at rest share
+    /// one), and how many points: the outline pushes along their averaged
+    /// normal. Empty when no two vertices share a place (its own normals do)
+    weld: (Vec<u32>, usize),
+}
+
+/// The vertices at the same place (`positions`, at rest) as one point each:
+/// each vertex's point and how many points; empty when none share one
+fn weld(positions: &[[f32; 3]]) -> (Vec<u32>, usize) {
+    let mut points: std::collections::HashMap<[i32; 3], u32> = std::collections::HashMap::new();
+    let ids: Vec<u32> = positions
+        .iter()
+        .map(|v| {
+            // A tenth of a millimetre apart: the same place
+            let key = v.map(|c| (c * 10_000.0).round() as i32);
+            let next = points.len() as u32;
+            *points.entry(key).or_insert(next)
+        })
+        .collect();
+    if points.len() == positions.len() { (Vec::new(), 0) } else { (ids, points.len()) }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    #[test]
+    fn a_flat_cube_corner_gets_one_outline_normal() {
+        // Three faces' vertices at one corner, each with its face's normal;
+        // a fourth vertex elsewhere keeps its own
+        let pos = [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]];
+        let nor = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0]];
+        let w = super::weld(&pos);
+        assert_eq!(w.1, 2);
+        let out = super::outline_normals(&nor, &w);
+        let k = 1.0 / 3f32.sqrt();
+        for v in &out[..3] {
+            assert!((v[0] - k).abs() < 1e-5 && (v[1] - k).abs() < 1e-5 && (v[2] - k).abs() < 1e-5);
+        }
+        assert_eq!(out[3], nor[3]);
+        // Nothing shared: no welding
+        assert!(super::weld(&pos[2..]).0.is_empty());
+        // A double-sided sheet (opposite normals at one place): each its own
+        let sheet = super::outline_normals(&[[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, -1.0, 0.0]], &super::weld(&[[0.0; 3], [0.0; 3]]));
+        assert_eq!(sheet, vec![[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, -1.0, 0.0]]);
+    }
+}
+
+/// The outline's normals: each vertex's averaged with every vertex at its
+/// place (`weld`), so a hard-edged (flat-shaded) mesh's outline stays whole
+/// instead of splitting into its faces
+fn outline_normals(normals: &[[f32; 4]], weld: &(Vec<u32>, usize)) -> Vec<[f32; 4]> {
+    let (ids, count) = weld;
+    if ids.len() != normals.len() {
+        return normals.to_vec();
+    }
+    let mut sum = vec![[0.0f32; 3]; *count];
+    for (n, &i) in normals.iter().zip(ids) {
+        for k in 0..3 {
+            sum[i as usize][k] += n[k];
+        }
+    }
+    ids.iter()
+        .zip(normals)
+        .map(|(&i, own)| {
+            let s = sum[i as usize];
+            let len = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+            // Opposite normals cancelling (a double-sided sheet): its own
+            if len < 1e-4 { *own } else { [s[0] / len, s[1] / len, s[2] / len, 0.0] }
+        })
+        .collect()
 }
 
 /// A mesh's tile crossfading: the placement before, how far in, and over how long
@@ -455,6 +524,7 @@ fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
         let n = p.positions.len();
         let points: Vec<[f32; 4]> = p.positions.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect();
         let normals: Vec<[f32; 4]> = p.normals.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect();
+        let welded = weld(&p.positions);
         let vb = unsafe {
             // libobs's gs_vbdata_create is an inline bzalloc: the same here
             let data = (api.bmalloc)(std::mem::size_of::<obs::VbData>()) as *mut obs::VbData;
@@ -466,8 +536,9 @@ fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
             // each (the Parts pass). Not one number: across a triangle
             // from torso (0) to leg (6) it would pass through 1–5
             // TEXCOORD4: where it is at rest (a gradient runs along it, fixed on the body)
-            (*data).num_tex = 5;
-            let tv = obs_copy(&[obs::TVertArray { width: 2, array: std::ptr::null_mut() }, obs::TVertArray { width: 4, array: std::ptr::null_mut() }, obs::TVertArray { width: 4, array: std::ptr::null_mut() }, obs::TVertArray { width: 4, array: std::ptr::null_mut() }, obs::TVertArray { width: 4, array: std::ptr::null_mut() }]);
+            // TEXCOORD5: the outline's normals (outline_normals)
+            (*data).num_tex = 6;
+            let tv = obs_copy(&[0, 1, 2, 3, 4, 5].map(|i| obs::TVertArray { width: if i == 0 { 2 } else { 4 }, array: std::ptr::null_mut() }));
             // Where its material's texture placement puts them
             (*tv).array = obs_copy(&placed_uvs(&p.uvs, model.materials[p.material].uv)) as *mut _;
             for group in 0..3 {
@@ -475,6 +546,7 @@ fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
                 (*tv.add(1 + group)).array = obs_copy(&channels) as *mut _;
             }
             (*tv.add(4)).array = obs_copy(&points) as *mut _;
+            (*tv.add(5)).array = obs_copy(&outline_normals(&normals, &welded)) as *mut _;
             (*data).tvarray = tv;
             // Dynamic: re-posed every frame (update_vertices)
             (api.gs_vertexbuffer_create)(data, obs::GS_DYNAMIC)
@@ -489,7 +561,7 @@ fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
                 rest[k] = [rest[k][0].min(v[k]), rest[k][1].max(v[k])];
             }
         }
-        meshes.push(Mesh { vb, ib, count: p.indices.len() as u32, material: p.material + materials, prim, vertices: n, layer, local_material: p.material, uvs: p.uvs.clone(), rest });
+        meshes.push(Mesh { vb, ib, count: p.indices.len() as u32, material: p.material + materials, prim, vertices: n, layer, local_material: p.material, uvs: p.uvs.clone(), rest, weld: welded });
     }
     meshes
 }
@@ -509,6 +581,17 @@ fn write_vertices<'a>(meshes: impl Iterator<Item = &'a Mesh>, points: &[Vec<[f32
             }
             std::ptr::copy_nonoverlapping(p.as_ptr(), (*data).points, mesh.vertices);
             std::ptr::copy_nonoverlapping(n.as_ptr(), (*data).normals, mesh.vertices);
+            // The outline's: averaged where vertices share a place, else its own
+            let tv = (*data).tvarray;
+            if (*data).num_tex >= 6 && !tv.is_null() && !(*tv.add(5)).array.is_null() {
+                let out = (*tv.add(5)).array as *mut [f32; 4];
+                if mesh.weld.0.is_empty() {
+                    std::ptr::copy_nonoverlapping(n.as_ptr(), out, mesh.vertices);
+                } else {
+                    let smooth = outline_normals(n, &mesh.weld);
+                    std::ptr::copy_nonoverlapping(smooth.as_ptr(), out, mesh.vertices);
+                }
+            }
             (api.gs_vertexbuffer_flush)(mesh.vb);
         }
     }

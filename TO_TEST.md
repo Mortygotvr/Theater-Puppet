@@ -335,6 +335,10 @@ what went wrong) and it comes off the list.
       source: its own GLBs, tiles (pictures) and shape keys show, and firing
       it changes that Puppet's tile. A source name not found now says so
       instead of showing the first Puppet's lists.
+- [ ] Havoc.glb, mesh s.465 (flat-shaded) and the tail: a style with an
+      outline draws one whole contour around them, no broken pieces or gaps
+      (the outline now pushes along normals averaged per point). Smooth
+      meshes look as before.
 - [ ] Tile redeem with several shape keys (Scene form: "➕ Shape key", each
       with its strength; an old redeem's single key shows as the first) and
       a Crossfade: the keys fade in with the texture, and out when it goes

@@ -27,7 +27,7 @@ uniform float4 outline_color;
 uniform float outline_jitter;
 uniform float outline_boil;
 uniform float time;
-// How much of its GLB shows (0–1): below 1 it dissolves, pixel by pixel
+// How much of its GLB shows (0â€“1): below 1 it dissolves, pixel by pixel
 uniform float glb_fade;
 // A tile crossfading (remote.rs): the tile before, where the UVs' tile maps
 // to (uv * xy + zw), and how far the new one has come in (1 = all of it)
@@ -108,6 +108,9 @@ struct VertIn {
 	float2 uv   : TEXCOORD0;
 	// Where it is at rest (a gradient runs along it)
 	float4 rest : TEXCOORD4;
+	// The outline's normal: averaged where vertices share a place (a
+	// flat-shaded mesh's outline stays whole)
+	float4 outline_norm : TEXCOORD5;
 };
 
 struct VertOut {
@@ -131,7 +134,7 @@ struct Surface {
 	float2 screen;
 	// Seconds, for styles that move
 	float time;
-	// Its gloss (0–1), as Blender's Principled BSDF: metalness and roughness
+	// Its gloss (0â€“1), as Blender's Principled BSDF: metalness and roughness
 	float metallic;
 	float roughness;
 	// What it gives off (added after the style, as Blender adds emission)
@@ -345,7 +348,9 @@ VertOut VSOutline(VertIn v)
 	float wobble = sin(q.x + seed) * sin(q.y * 1.3 + seed * 1.7) * sin(q.z * 0.7 + seed * 2.3);
 	// Thinner and thicker, never gone (a line that pinches to nothing breaks)
 	float width = outline_width * max(0.4, 1.0 + outline_jitter * wobble);
-	float3 p = v.pos.xyz + normalize(v.norm) * width;
+	// Along the smoothed normal: a hard edge's faces don't split apart
+	float3 push = dot(v.outline_norm.xyz, v.outline_norm.xyz) > 1e-6 ? v.outline_norm.xyz : v.norm;
+	float3 p = v.pos.xyz + normalize(push) * width;
 	o.pos = mul(float4(p, 1.0), mvp);
 	o.uv = v.uv;
 	o.norm = v.norm;
