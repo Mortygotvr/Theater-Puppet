@@ -602,7 +602,7 @@ fn load_with(path: &Path, meshes_needed: bool) -> Result<Model, String> {
                     _ => node_m,
                 };
                 let p = m.transform_point3(Vec3::from(positions[i]));
-                let nn = m.transform_vector3(Vec3::from(normals[i])).normalize_or(Vec3::Y);
+                let nn = crate::pose::turn_normal(&m, Vec3::from(normals[i]));
                 min = min.min(p);
                 max = max.max(p);
                 out_p.push(p.to_array());

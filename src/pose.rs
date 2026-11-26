@@ -75,6 +75,33 @@ impl Pose {
     }
 }
 
+/// `normal` moved by `m` as a surface's normal moves: by the inverse
+/// transpose, so a part scaled unevenly (taller than wide, kept unapplied in
+/// Blender) still has normals square to its surface
+#[cfg(test)]
+#[test]
+fn a_stretched_part_keeps_its_normals_square() {
+    // A slope (normal up and out) on a part three times taller than wide:
+    // the surface gets steeper, so its normal tips toward the side
+    let m = Mat4::from_scale(Vec3::new(1.0, 3.0, 1.0));
+    let n = turn_normal(&m, Vec3::new(1.0, 1.0, 0.0).normalize());
+    let along = m.transform_vector3(Vec3::new(-1.0, 1.0, 0.0)); // a line on the surface, stretched
+    assert!(n.dot(along).abs() < 1e-5, "{n}");
+    // Mirrored (a negative scale): still the outside
+    let mirror = turn_normal(&Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)), Vec3::X);
+    assert!((mirror - Vec3::NEG_X).length() < 1e-6);
+}
+
+pub fn turn_normal(m: &Mat4, normal: Vec3) -> Vec3 {
+    let m3 = glam::Mat3::from_mat4(*m);
+    // Scaled the same every way (nearly every bone): the matrix itself does
+    let (a, b, c) = (m3.x_axis.length_squared(), m3.y_axis.length_squared(), m3.z_axis.length_squared());
+    let even = (a - b).abs() <= 1e-3 * a.max(b) && (a - c).abs() <= 1e-3 * a.max(c) && m3.x_axis.dot(m3.y_axis).abs() <= 1e-3 * a.max(b) && m3.x_axis.dot(m3.z_axis).abs() <= 1e-3 * a.max(c) && m3.y_axis.dot(m3.z_axis).abs() <= 1e-3 * b.max(c);
+    let det = if even { 0.0 } else { m3.determinant() };
+    let n = if !even && det.abs() > 1e-12 { m3.inverse().transpose() * normal } else { m3 * normal };
+    n.normalize_or(Vec3::Y)
+}
+
 /// Every primitive's vertices skinned to `pose` (its world matrices must be
 /// current), as the GPU takes them: [x, y, z, 0]
 pub fn skin(model: &Model, pose: &Pose, morph: &[f32], points: &mut [Vec<[f32; 4]>], normals: &mut [Vec<[f32; 4]>]) {
@@ -132,7 +159,7 @@ pub fn skin(model: &Model, pose: &Pose, morph: &[f32], points: &mut [Vec<[f32; 4
                         }
                     }
                     let p = m.transform_point3(at(i, &positions[i]));
-                    let n = m.transform_vector3(facing(i, &normals[i])).normalize_or(Vec3::Y);
+                    let n = turn_normal(&m, facing(i, &normals[i]));
                     out_p[i] = [p.x, p.y, p.z, 0.0];
                     out_n[i] = [n.x, n.y, n.z, 0.0];
                 }
@@ -141,7 +168,7 @@ pub fn skin(model: &Model, pose: &Pose, morph: &[f32], points: &mut [Vec<[f32; 4
                 let m = pose.world[*node];
                 for i in 0..positions.len() {
                     let p = m.transform_point3(at(i, &positions[i]));
-                    let n = m.transform_vector3(facing(i, &normals[i])).normalize_or(Vec3::Y);
+                    let n = turn_normal(&m, facing(i, &normals[i]));
                     out_p[i] = [p.x, p.y, p.z, 0.0];
                     out_n[i] = [n.x, n.y, n.z, 0.0];
                 }
