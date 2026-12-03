@@ -19,6 +19,8 @@
 //! the next one).
 
 use std::net::UdpSocket;
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -107,6 +109,102 @@ pub fn parse_with_place(text: &str) -> Option<(Face, Option<Vec3>)> {
     Some((face, place.filter(|p: &Vec3| p.is_finite())))
 }
 
+/// The phone's address as typed, as an address: "http://192.168.1.20:49983/"
+/// -> "192.168.1.20" (people copy it with its port, or from a browser)
+pub fn host(typed: &str) -> &str {
+    let mut h = typed.trim();
+    if let Some((_, rest)) = h.split_once("://") {
+        h = rest;
+    }
+    h = h.trim_end_matches('/');
+    // An IPv4 address or a name with its port (an IPv6 one has several ':')
+    if h.matches(':').count() == 1 {
+        h = h.split_once(':').map(|(a, _)| a).unwrap_or(h);
+    }
+    h.trim()
+}
+
+/// Which of this PC's addresses reaches `phone` (no packet is sent: the
+/// system only picks the route), to say in the status: a VPN's address there
+/// means the phone is asked through the VPN, not the Wi-Fi
+fn route_to(phone: std::net::SocketAddr) -> Option<std::net::IpAddr> {
+    let probe = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    probe.connect(phone).ok()?;
+    probe.local_addr().ok().map(|a| a.ip())
+}
+
+/// What happened lately, for the log under the iFacialMocap tab (newest last)
+static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const LOG_LINES: usize = 60;
+
+/// A line in the tab's log (with the time of day) and in theater_puppet.log
+fn note(msg: &str) {
+    crate::log(&format!("[Puppet] 📱 iFacialMocap: {msg}"));
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if log.len() >= LOG_LINES {
+        log.pop_front();
+    }
+    log.push_back(format!("{} {msg}", clock()));
+}
+
+/// The tab's log, oldest first
+pub fn log_lines() -> Vec<String> {
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+}
+
+pub fn clear_log() {
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The time of day, HH:MM:SS (the PC's clock)
+fn clock() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            weekday: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            ms: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(t: *mut SystemTime);
+        }
+        let mut t = SystemTime::default();
+        unsafe { GetLocalTime(&mut t) };
+        format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        format!("{:02}:{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60, secs % 60)
+    }
+}
+
+/// The status while no face comes: what's known to be wrong, else what to check
+fn waiting(ip: &str, target: Option<std::net::SocketAddr>, from: Option<std::net::IpAddr>, problem: Option<&str>, had: bool, port: u16) -> String {
+    if let Some(p) = problem {
+        return p.to_string();
+    }
+    if ip.is_empty() {
+        return format!("listening on port {port}; type the phone's address below (iFacialMocap shows it) so Puppet can ask it to send");
+    }
+    let phone = target.map(|t| t.ip().to_string()).unwrap_or(ip.to_string());
+    let via = from.map(|f| format!(" (from this PC's {f})")).unwrap_or_default();
+    if had {
+        return format!("the phone at {phone} stopped sending: is iFacialMocap still open, the screen on?");
+    }
+    format!(
+        "asking the phone at {phone}{via}, nothing back yet. Check: iFacialMocap open on the phone; phone and PC on the same network (a VPN on, or a guest Wi-Fi, keeps them apart); OBS let through Windows Firewall (below) or another antivirus' firewall; no other app (VSeeFace, VNyan, Warudo…) asking the phone at the same time"
+    )
+}
+
 /// The next place seen is the head at rest again (the dock's "Re-centre head")
 static RECENTRE: AtomicBool = AtomicBool::new(false);
 
@@ -135,7 +233,7 @@ pub fn restart(config: &Config) {
                     super::set_status(Source::IFacialMocap, format!("port {port} is in use by another program: close it"));
                     if !told {
                         told = true;
-                        crate::log(&format!("[Puppet] ⚠️ iFacialMocap: can't listen on UDP {port} ({e}): another program has it; trying again every second"));
+                        note(&format!("⚠️ can't listen on UDP port {port} ({e}): another program has it (VSeeFace, VNyan, Warudo, iFacialMocap's PC app…); trying again every second"));
                     }
                     std::thread::sleep(Duration::from_secs(1));
                     if GENERATION.load(Ordering::SeqCst) != generation {
@@ -146,7 +244,8 @@ pub fn restart(config: &Config) {
         };
         let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
         super::set_status(Source::IFacialMocap, format!("listening on port {port}"));
-        crate::log(&format!("[Puppet] 📱 iFacialMocap: listening on UDP {port}"));
+        note(&format!("listening on UDP port {port}; phone's address: \"{}\"", phone.ip.trim()));
+        let started = Instant::now();
         let mut asked: Option<Instant> = None;
         let mut received = false;
         let mut buf = [0u8; 8192];
@@ -154,15 +253,94 @@ pub fn restart(config: &Config) {
         let mut neutral: Option<Vec3> = None;
         let mut steady = [Steady::default(); 3];
         let mut last: Option<Instant> = None;
+        // When the last face came; what's wrong, said once in the log
+        let mut last_face: Option<Instant> = None;
+        let mut said_unread = false;
+        let mut said_refused = false;
+        let mut said_route = false;
+        let ip = host(&phone.ip).to_string();
+        // Where the phone is and which of this PC's addresses asks it, once read
+        let mut target: Option<std::net::SocketAddr> = None;
+        let mut from: Option<std::net::IpAddr> = None;
+        // What to say while nothing comes: the last problem seen
+        let mut problem: Option<String> = None;
+        // The last state put in the log
+        let mut said = String::new();
         while GENERATION.load(Ordering::SeqCst) == generation {
             // The phone sends once asked; asked again now and then, in case the app restarted
-            let ip = phone.ip.trim();
             if !ip.is_empty() && asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-                let _ = socket.send_to(START, (ip, port));
                 asked = Some(Instant::now());
+                use std::net::ToSocketAddrs;
+                match (ip.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) {
+                    None => problem = Some(format!("\"{}\" isn't an address: type the numbers iFacialMocap shows on the phone, like 192.168.1.20", phone.ip.trim())),
+                    Some(to) => {
+                        if target != Some(to) {
+                            target = Some(to);
+                            from = route_to(to);
+                        }
+                        if from == Some(to.ip()) {
+                            problem = Some(format!("{} is this PC's address: type the phone's (iFacialMocap shows it on the phone)", to.ip()));
+                        } else if let Err(e) = socket.send_to(START, to) {
+                            problem = Some(format!("can't send to the phone at {}: {e}", to.ip()));
+                        }
+                        if !said_route {
+                            said_route = true;
+                            let via = from.map(|f| f.to_string()).unwrap_or("?".into());
+                            note(&format!("asking the phone at {to} to send, from this PC's {via}"));
+                        }
+                    }
+                }
             }
-            let Ok((len, _)) = socket.recv_from(&mut buf) else { continue };
-            let Some((face, place)) = std::str::from_utf8(&buf[..len]).ok().and_then(parse_with_place) else { continue };
+            let quiet = last_face.map_or(started.elapsed(), |t| t.elapsed());
+            if quiet > Duration::from_secs(4) {
+                let now = waiting(&ip, target, from, problem.as_deref(), last_face.is_some(), port);
+                // Each new state in the log, once
+                if now != said {
+                    note(&format!("⚠️ {now}"));
+                    said = now.clone();
+                    received = false;
+                }
+                super::set_status(Source::IFacialMocap, now);
+            }
+            let (len, sender) = match socket.recv_from(&mut buf) {
+                Ok(got) => got,
+                // Windows: the phone's address answered that nothing listens
+                // on its port (iFacialMocap closed, or not the phone)
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    problem = Some(format!("{ip} answered that iFacialMocap isn't listening: open the app on the phone (in front, screen on), or check the address"));
+                    if !said_refused {
+                        said_refused = true;
+                        note(&format!("⚠️ {ip} refused the start message (the app isn't open there, or it isn't the phone)"));
+                    }
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let text = String::from_utf8_lossy(&buf[..len]);
+            let Some((face, place)) = parse_with_place(&text) else {
+                // Our own start message (the address is this PC's), or a face
+                // lost: not a problem; anything else is said once
+                if &buf[..len] != START && !text.contains("trackingStatus") {
+                    problem = Some(format!("data comes from {} but can't be read (said in the log)", sender.ip()));
+                    if !said_unread {
+                        said_unread = true;
+                        let head: String = text.chars().take(200).collect();
+                        note(&format!("⚠️ from {sender}, {len} bytes not understood: {head:?}"));
+                    }
+                } else if text.contains("trackingStatus") {
+                    last_face = Some(Instant::now());
+                    let now = "receiving, but the phone doesn't see a face";
+                    if said != now {
+                        note(&format!("connected to {}, but the phone doesn't see a face", sender.ip()));
+                        said = now.to_string();
+                        received = false;
+                    }
+                    super::set_status(Source::IFacialMocap, now);
+                }
+                continue;
+            };
+            last_face = Some(Instant::now());
+            problem = None;
             // Where the head is: standing at the user's eye height, moved as it moved from rest
             if let Some(at) = place {
                 // The neck, not the head's middle (a nod isn't a lean), steadied:
@@ -183,7 +361,8 @@ pub fn restart(config: &Config) {
             super::set_status(Source::IFacialMocap, "receiving");
             if !received {
                 received = true;
-                crate::log("[Puppet] 📱 iFacialMocap: receiving the face");
+                said.clear();
+                note(&format!("✅ receiving the face from {}", sender.ip()));
             }
         }
     });
@@ -237,5 +416,14 @@ mod tests {
         assert!(parse("trackingStatus-0|eyeBlink_L&50|jawOpen&25|=head#0,10,0,0,0,0|").is_none());
         assert!(parse("trackingStatus&0|eyeBlink_L&50|=head#0,10,0,0,0,0|").is_none());
         assert!(parse("").is_none());
+    }
+
+    #[test]
+    fn the_address_as_people_type_it() {
+        assert_eq!(host(" 192.168.1.20 "), "192.168.1.20");
+        assert_eq!(host("192.168.1.20:49983"), "192.168.1.20");
+        assert_eq!(host("http://192.168.1.20:49983/"), "192.168.1.20");
+        assert_eq!(host("iphone.local"), "iphone.local");
+        assert_eq!(host(""), "");
     }
 }

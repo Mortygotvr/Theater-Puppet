@@ -3,6 +3,16 @@
 What's built but not yet tried live, newest first. Tick it (or tell Claude
 what went wrong) and it comes off the list.
 
+## iFacialMocap: what's wrong, and its log
+- [ ] iFacialMocap tab, nothing typed as the address: "Now:" asks for the
+      phone's address. Type it as `192.168.1.20:49983`: still connects.
+- [ ] The app closed on the phone: "Now:" (and the Log) says the phone's
+      address answered that iFacialMocap isn't listening. Open it: the Log
+      says "✅ receiving the face from …".
+- [ ] The PC's own address typed: says so. Phone covered: "doesn't see a face".
+- [ ] Log: newest at the bottom, a line per change (not one per second);
+      Clear empties it; "Open the full log file" opens theater_puppet.log.
+
 ## Spring bones per GLB
 - [ ] 🪢 Spring bones (the avatar's box) lists only the kinds the avatar has
       (no avatar springs: says so).

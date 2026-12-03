@@ -87,6 +87,11 @@ fn obs_user_dir() -> PathBuf {
     }
 }
 
+/// theater_puppet.log, in OBS's logs folder
+pub fn log_path() -> PathBuf {
+    obs_user_dir().join("logs").join("theater_puppet.log")
+}
+
 /// A line in OBS's logs folder, theater_puppet.log
 pub fn log(msg: &str) {
     if cfg!(test) {

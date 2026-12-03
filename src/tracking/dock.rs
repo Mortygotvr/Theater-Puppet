@@ -93,6 +93,15 @@ pub fn answer(args: &str) -> String {
             super::ifacialmocap::recentre();
             true
         }
+        "ifacialmocap_clear_log" => {
+            super::ifacialmocap::clear_log();
+            true
+        }
+        // The whole log file (every input's lines), in the user's text editor
+        "open_log" => {
+            let path = crate::log_path();
+            cfg!(windows) && path.exists() && std::process::Command::new("notepad.exe").arg(&path).spawn().is_ok()
+        }
         "telemetry_calibrate" => {
             telemetry::calibrate(args.get("now").and_then(|n| n.as_bool()).unwrap_or(false));
             true
@@ -192,6 +201,7 @@ pub fn answer(args: &str) -> String {
         "telemetry_scale": c.telemetry_scale,
         "ifacialmocap": c.ifacialmocap.enabled,
         "ifacialmocap_status": status(Source::IFacialMocap, c.ifacialmocap.enabled),
+        "ifacialmocap_log": super::ifacialmocap::log_lines(),
         "mediapipe": c.mediapipe,
         "mediapipe_status": status(Source::MediaPipe, c.mediapipe),
         "firewall": super::firewall::status(),
@@ -233,7 +243,10 @@ mod tests {
         let mut n = 0;
         for f in std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "rhai")) {
             let src = std::fs::read_to_string(f.path()).unwrap();
-            if let Err(e) = rhai::Engine::new().compile(&src) {
+            // Release builds' limits, as OBS runs them (debug builds allow less nesting)
+            let mut engine = rhai::Engine::new();
+            engine.set_max_expr_depths(64, 32);
+            if let Err(e) = engine.compile(&src) {
                 panic!("{}: {e}", f.path().display());
             }
             n += 1;

@@ -324,6 +324,7 @@ fn ui(ui) {
                 tracking(#{ action: "ifacialmocap_recentre" });
             }
             ui.small("Sit as you normally do, then click. Head position: set it to iFacialMocap in General.");
+            this.ifacialmocap_log(ui, s);
         },
         "MediaPipe" => {
             input_on(ui, c, "mediapipe", "MediaPipe (webcam: body and face)");
@@ -512,6 +513,34 @@ fn ui(ui) {
 
 /// A phone's (or headset's) address: typed, saved with Enter or Apply
 /// (called as this.phone_address: what's typed stays in the dock's edits)
+/// iFacialMocap's log: what happened lately (connecting, what's wrong),
+/// the newest at the bottom
+fn ifacialmocap_log(ui, s) {
+    ui.separator();
+    ui.strong("Log");
+    let lines = if "ifacialmocap_log" in s { s.ifacialmocap_log } else { [] };
+    if lines.is_empty() {
+        ui.small("(nothing yet: turn iFacialMocap on above)");
+    } else {
+        let shown = 14;
+        let from = if lines.len() > shown { lines.len() - shown } else { 0 };
+        if from > 0 { ui.small(`… ${from} earlier lines in the log file`); }
+        for i in from..lines.len() {
+            ui.small(lines[i]);
+        }
+    }
+    ui.row();
+    if ui.button("Clear") {
+        tracking(#{ action: "ifacialmocap_clear_log" });
+    }
+    if ui.button("Open the full log file") {
+        tracking(#{ action: "open_log" });
+    }
+    ui.end();
+    ui.small("Someone can't connect? Ask them for these lines (or the file: OBS's logs folder, theater_puppet.log).");
+    ui.repaint_after(1.0);
+}
+
 fn phone_address(ui, c, key) {
     ui.row();
     let shown = if key in this.edits { this.edits[key] } else { c[key].ip };

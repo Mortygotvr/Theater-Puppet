@@ -690,7 +690,10 @@ mod tests {
     fn the_configuration_script_parses() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("theater-scripts").join("puppet_configuration.rhai");
         let text = std::fs::read_to_string(&path).unwrap();
-        if let Err(e) = rhai::Engine::new().compile(&text) {
+        // Release builds' limits, as OBS runs it (debug builds allow less nesting)
+        let mut engine = rhai::Engine::new();
+        engine.set_max_expr_depths(64, 32);
+        if let Err(e) = engine.compile(&text) {
             panic!("{}: {e}", path.display());
         }
     }
