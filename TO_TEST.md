@@ -3,6 +3,13 @@
 What's built but not yet tried live, newest first. Tick it (or tell Claude
 what went wrong) and it comes off the list.
 
+## iFacialMocap: the port alone
+- [ ] VMagicMirror open, then OBS: iFacialMocap's tab says port 49983 is in
+      use by another program (not "listening" and nothing). Close
+      VMagicMirror fully: within a second it listens, the face moves.
+- [ ] OBS first, then VMagicMirror: Puppet keeps the face.
+- [ ] Changing the phone's address: no "another program has it" in the Log.
+
 ## iFacialMocap: what's wrong, and its log
 - [ ] iFacialMocap tab, nothing typed as the address: "Now:" asks for the
       phone's address. Type it as `192.168.1.20:49983`: still connects.

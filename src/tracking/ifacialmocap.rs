@@ -109,6 +109,62 @@ pub fn parse_with_place(text: &str) -> Option<(Face, Option<Vec3>)> {
     Some((face, place.filter(|p: &Vec3| p.is_finite())))
 }
 
+/// Port `port` for this program alone. Windows lets a program share a UDP
+/// port it opened with another that asks to (VMagicMirror does), and then
+/// only one of them gets the phone's packets: Puppet listened and got
+/// nothing. Asking for it alone (SO_EXCLUSIVEADDRUSE) makes a shared port
+/// an error, said in the tab, and keeps others off it while Puppet has it
+#[cfg(windows)]
+fn bind_alone(port: u16) -> std::io::Result<UdpSocket> {
+    bind_with(port, !4) // SO_EXCLUSIVEADDRUSE
+}
+
+/// Port `port` with a socket option set to 1 before it's taken
+#[cfg(windows)]
+fn bind_with(port: u16, option: i32) -> std::io::Result<UdpSocket> {
+    use std::os::windows::io::FromRawSocket;
+    #[repr(C)]
+    struct SockaddrIn {
+        family: u16,
+        port: u16,
+        addr: u32,
+        zero: [u8; 8],
+    }
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAStartup(version: u16, data: *mut u8) -> i32;
+        fn socket(af: i32, kind: i32, protocol: i32) -> usize;
+        fn setsockopt(s: usize, level: i32, name: i32, value: *const i32, len: i32) -> i32;
+        fn bind(s: usize, addr: *const SockaddrIn, len: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+    const INVALID_SOCKET: usize = !0;
+    const SOL_SOCKET: i32 = 0xffff;
+    unsafe {
+        // Winsock started (counted: as many starts as wanted)
+        let mut data = [0u8; 512];
+        WSAStartup(0x0202, data.as_mut_ptr());
+        let s = socket(2, 2, 17); // AF_INET, SOCK_DGRAM, IPPROTO_UDP
+        if s == INVALID_SOCKET {
+            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+        let on: i32 = 1;
+        let addr = SockaddrIn { family: 2, port: port.to_be(), addr: 0, zero: [0; 8] };
+        if setsockopt(s, SOL_SOCKET, option, &on, 4) != 0 || bind(s, &addr, std::mem::size_of::<SockaddrIn>() as i32) != 0 {
+            let e = std::io::Error::from_raw_os_error(WSAGetLastError());
+            closesocket(s);
+            return Err(e);
+        }
+        Ok(UdpSocket::from_raw_socket(s as _))
+    }
+}
+
+#[cfg(not(windows))]
+fn bind_alone(port: u16) -> std::io::Result<UdpSocket> {
+    UdpSocket::bind(("0.0.0.0", port))
+}
+
 /// The phone's address as typed, as an address: "http://192.168.1.20:49983/"
 /// -> "192.168.1.20" (people copy it with its port, or from a browser)
 pub fn host(typed: &str) -> &str {
@@ -223,19 +279,23 @@ pub fn restart(config: &Config) {
     }
     let _ = std::thread::Builder::new().name("theater-puppet-ifacialmocap".into()).spawn(move || {
         let port = if phone.port == 0 { 49983 } else { phone.port };
-        // Another program on the port (only one can listen): tried again
-        // every second, so it starts as soon as that one closes
+        // Another program on the port: tried again and again, so it starts
+        // as soon as that one closes. The listener this one replaces lets go
+        // within a quarter second: only a longer wait is another program
+        let tried = Instant::now();
         let mut told = false;
         let socket = loop {
-            match UdpSocket::bind(("0.0.0.0", port)) {
+            match bind_alone(port) {
                 Ok(s) => break s,
                 Err(e) => {
-                    super::set_status(Source::IFacialMocap, format!("port {port} is in use by another program: close it"));
-                    if !told {
-                        told = true;
-                        note(&format!("⚠️ can't listen on UDP port {port} ({e}): another program has it (VSeeFace, VNyan, Warudo, iFacialMocap's PC app…); trying again every second"));
+                    if tried.elapsed() > Duration::from_millis(1500) {
+                        super::set_status(Source::IFacialMocap, format!("port {port} is in use by another program (VMagicMirror, VSeeFace, VNyan, Warudo, VRCFaceTracking…): close it fully, from the tray too"));
+                        if !told {
+                            told = true;
+                            note(&format!("⚠️ can't listen on UDP port {port} ({e}): another program has it (VMagicMirror, VSeeFace, VNyan, Warudo, VRCFaceTracking, iFacialMocap's PC app…); trying again every second"));
+                        }
                     }
-                    std::thread::sleep(Duration::from_secs(1));
+                    std::thread::sleep(Duration::from_millis(250));
                     if GENERATION.load(Ordering::SeqCst) != generation {
                         return;
                     }
@@ -425,5 +485,35 @@ mod tests {
         assert_eq!(host("http://192.168.1.20:49983/"), "192.168.1.20");
         assert_eq!(host("iphone.local"), "iphone.local");
         assert_eq!(host(""), "");
+    }
+
+    /// Port taken alone: a second program can't share it, even asking to
+    #[test]
+    fn the_port_is_ours_alone() {
+        let ours = bind_alone(0).unwrap();
+        let port = ours.local_addr().unwrap().port();
+        assert_ne!(port, 0);
+        assert!(bind_alone(port).is_err());
+        assert!(UdpSocket::bind(("0.0.0.0", port)).is_err());
+        // It receives
+        let to = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        to.send_to(b"hi", ("127.0.0.1", port)).unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(ours.recv_from(&mut buf).unwrap().0, 2);
+        drop(ours);
+        // Free again once let go
+        assert!(bind_alone(port).is_ok());
+    }
+
+    /// Another program that opened the port first, asking to share it (as
+    /// VMagicMirror does): said as taken, not shared without a word
+    #[test]
+    #[cfg(windows)]
+    fn a_shared_port_is_said_taken() {
+        let other = bind_with(0, 4).unwrap(); // SO_REUSEADDR
+        let port = other.local_addr().unwrap().port();
+        assert!(bind_with(port, 4).is_ok(), "two sharing programs both get it");
+        assert!(bind_alone(port).is_err(), "Puppet doesn't share it");
     }
 }
