@@ -151,6 +151,10 @@ fn bind_with(port: u16, option: i32) -> std::io::Result<UdpSocket> {
         }
         let on: i32 = 1;
         let addr = SockaddrIn { family: 2, port: port.to_be(), addr: 0, zero: [0; 8] };
+        // A 1 MB receive buffer, as the Unity receiver has: 60 packets a
+        // second never overflow it while the thread is busy (best effort)
+        let big: i32 = 1 << 20;
+        setsockopt(s, SOL_SOCKET, 0x1002, &big, 4); // SO_RCVBUF
         if setsockopt(s, SOL_SOCKET, option, &on, 4) != 0 || bind(s, &addr, std::mem::size_of::<SockaddrIn>() as i32) != 0 {
             let e = std::io::Error::from_raw_os_error(WSAGetLastError());
             closesocket(s);
@@ -249,7 +253,11 @@ fn waiting(ip: &str, target: Option<std::net::SocketAddr>, from: Option<std::net
         return p.to_string();
     }
     if ip.is_empty() {
-        return format!("listening on port {port}; type the phone's address below (iFacialMocap shows it) so Puppet can ask it to send");
+        // This PC's address on the network (the route out picked; nothing is sent)
+        let here = route_to(std::net::SocketAddr::from(([192, 168, 0, 1], 9))).map(|a| a.to_string()).unwrap_or("this PC's address".into());
+        return format!(
+            "listening on port {port}, nothing yet. Either type the phone's address below (iFacialMocap shows it), or on the phone set iFacialMocap → Settings → Destination Setting → Destination IP Address to {here}"
+        );
     }
     let phone = target.map(|t| t.ip().to_string()).unwrap_or(ip.to_string());
     let via = from.map(|f| format!(" (from this PC's {f})")).unwrap_or_default();
@@ -308,7 +316,12 @@ pub fn restart(config: &Config) {
         let started = Instant::now();
         let mut asked: Option<Instant> = None;
         let mut received = false;
-        let mut buf = [0u8; 8192];
+        // A UDP packet can be up to 64 KB: a smaller buffer makes Windows
+        // drop a bigger one with an error, not cut it
+        let mut buf = vec![0u8; 65536];
+        // Receive errors already said (each kind once), and packets so far
+        let mut said_errors: Vec<String> = Vec::new();
+        let mut packets: u64 = 0;
         // The neck at rest; the neck's place steadied, and when it last came
         let mut neutral: Option<Vec3> = None;
         let mut steady = [Steady::default(); 3];
@@ -374,8 +387,23 @@ pub fn restart(config: &Config) {
                     }
                     continue;
                 }
-                Err(_) => continue,
+                // The wait timing out: nothing came, as expected while waiting
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                // Anything else: a packet lost, said once per kind (it was silent)
+                Err(e) => {
+                    let what = format!("{:?} (os error {})", e.kind(), e.raw_os_error().unwrap_or(0));
+                    if !said_errors.contains(&what) {
+                        note(&format!("⚠️ receiving failed: {e} [{what}]"));
+                        said_errors.push(what);
+                    }
+                    problem = Some(format!("packets come but receiving them fails: {e}"));
+                    continue;
+                }
             };
+            packets += 1;
+            if packets == 1 {
+                note(&format!("first packet: {len} bytes from {sender}"));
+            }
             let text = String::from_utf8_lossy(&buf[..len]);
             let Some((face, place)) = parse_with_place(&text) else {
                 // Our own start message (the address is this PC's), or a face
