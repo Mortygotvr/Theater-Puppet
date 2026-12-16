@@ -310,6 +310,10 @@ fn ui(ui) {
             ui.strong("How it feels");
             cfg_check(ui, c, "mirror", "Mirror (your left moves the avatar's right)");
             cfg_slider(ui, c, "head_strength", "Head turn strength", 0.0, 1.5);
+            // (Not there: the plugin is older than this window)
+            if "head_nod" in c {
+                cfg_slider(ui, c, "head_nod", "Head up and down (1 all of it, 0 stays level)", 0.0, 1.0);
+            }
             cfg_slider(ui, c, "spine_lean", "Lean with the spine and hips before the legs bend", 0.0, 1.0);
             cfg_slider(ui, c, "torso_follow", "Torso turns with the head", 0.0, 1.0);
             cfg_slider(ui, c, "smoothing", "Smoothing (0 raw, 1 smooth but a little late)", 0.0, 1.0);
@@ -324,6 +328,11 @@ fn ui(ui) {
                 tracking(#{ action: "ifacialmocap_recentre" });
             }
             ui.small("Sit as you normally do, then click. Head position: set it to iFacialMocap in General.");
+            // (Not there: the plugin is older than this window)
+            if "ifacialmocap_remove_smile" in c {
+                cfg_slider(ui, c, "ifacialmocap_remove_smile", "Remove smile (0 as the phone sees it, 1 no smile)", 0.0, 1.0);
+                ui.small("The avatar smiles when you don't: relax your face and raise it until the smile goes. A big smile still shows.");
+            }
             this.ifacialmocap_log(ui, s);
         },
         "MediaPipe" => {
@@ -345,10 +354,12 @@ fn ui(ui) {
             feel_sliders(ui, c, "steamvr_feel");
         },
         "Telemetry" => {
-            input_on(ui, c, "telemetry", "VR telemetry (the headset's own server, no SteamVR here)");
+            input_on(ui, c, "telemetry", "VR telemetry (head, hands, fingers and eyes from the headset, no SteamVR here)");
             status_line(ui, s, "Telemetry");
             this.phone_address(ui, c, "telemetry");
+            ui.small("The address: the Steam Frame's, with Theater Frame on it (or the PC's that runs VRtoUnity: no eyes from there).");
             cfg_slider(ui, c, "telemetry_scale", "Scale (reach)", 0.5, 3.0);
+            cfg_slider(ui, c, "telemetry_brows", "Eyebrows (from your eyes)", 0.0, 1.5);
             ui.label(`T-pose: ${s.telemetry_calibration}`);
             ui.row();
             if ui.button("Calibrate (press both triggers)") { tracking(#{ action: "telemetry_calibrate", now: false }); }

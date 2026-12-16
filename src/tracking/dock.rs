@@ -6,7 +6,7 @@
 //! JSON with an `action`:
 //! - `get` (or none): the state below;
 //! - `set`: the settings given (`leap_height`, `leap_forward`, metres;
-//!   `telemetry_scale`);
+//!   `telemetry_scale`, `telemetry_brows`);
 //! - `leap_centre`: the Leap's hands where they are now become hands resting
 //!   in front of the avatar (sets `leap_height` and `leap_forward`);
 //! - `telemetry_calibrate` (`now`: at once, else when both triggers are
@@ -68,6 +68,9 @@ pub fn answer(args: &str) -> String {
             }
             if let Some(v) = number("telemetry_scale") {
                 c.telemetry_scale = v.clamp(0.2, 5.0);
+            }
+            if let Some(v) = number("telemetry_brows") {
+                c.telemetry_brows = v.clamp(0.0, 1.5);
             }
             config::set(c);
             true
@@ -199,6 +202,7 @@ pub fn answer(args: &str) -> String {
         "telemetry_status": status(Source::Telemetry, c.telemetry.enabled),
         "telemetry_calibration": telemetry::calibration_state(),
         "telemetry_scale": c.telemetry_scale,
+        "telemetry_brows": c.telemetry_brows,
         "ifacialmocap": c.ifacialmocap.enabled,
         "ifacialmocap_status": status(Source::IFacialMocap, c.ifacialmocap.enabled),
         "ifacialmocap_log": super::ifacialmocap::log_lines(),

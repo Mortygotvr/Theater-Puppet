@@ -28,7 +28,7 @@ impl Default for Phone {
 /// its own pick, or None: the same as every Puppet's (Config::assign). Kept
 /// in the source's settings ("assign.<Part>")
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct OwnAssign(pub [Option<Pick>; 6]);
+pub struct OwnAssign(pub [Option<Pick>; 7]);
 
 impl OwnAssign {
     /// Every Puppet's assignment with this one's own picks over it
@@ -84,6 +84,7 @@ pub fn pick_from(text: &str) -> Option<Pick> {
 #[serde(default)]
 pub struct Assign {
     pub expressions: Pick,
+    pub eyes: Pick,
     pub head_turn: Pick,
     pub head_position: Pick,
     pub arms: Pick,
@@ -95,6 +96,7 @@ impl Assign {
     pub fn get(&self, part: Part) -> Pick {
         match part {
             Part::Expressions => self.expressions,
+            Part::Eyes => self.eyes,
             Part::HeadTurn => self.head_turn,
             Part::HeadPosition => self.head_position,
             Part::Arms => self.arms,
@@ -106,6 +108,7 @@ impl Assign {
     pub fn set(&mut self, part: Part, pick: Pick) {
         match part {
             Part::Expressions => self.expressions = pick,
+            Part::Eyes => self.eyes = pick,
             Part::HeadTurn => self.head_turn = pick,
             Part::HeadPosition => self.head_position = pick,
             Part::Arms => self.arms = pick,
@@ -119,11 +122,16 @@ impl Assign {
 #[serde(default)]
 pub struct Config {
     pub ifacialmocap: Phone,
+    /// How much of iFacialMocap's smile is taken off (0 none, 1 all of it):
+    /// for a face it sees smiling at rest
+    pub ifacialmocap_remove_smile: f32,
     pub steamvr: bool,
-    /// The headset's own telemetry server: its address, poses on this port, fingers on the next
+    /// The headset's own telemetry server: its address, poses on this port, fingers on the next, eyes on the one after
     pub telemetry: Phone,
     /// VR telemetry's hands, hips and feet moved this much farther from the head (1 = as tracked)
     pub telemetry_scale: f32,
+    /// How much the brows follow the headset's eyes (it covers the real ones); 0: not at all
+    pub telemetry_brows: f32,
     /// How much of what VR telemetry and SteamVR track the avatar copies, part by part
     pub telemetry_feel: VrFeel,
     pub steamvr_feel: VrFeel,
@@ -153,6 +161,9 @@ pub struct Config {
     pub mirror: bool,
     /// How much of your head's turn the avatar's makes (1 = all)
     pub head_strength: f32,
+    /// How much of that turn's up and down is kept (1 = all, 0 = the head
+    /// stays level), whatever drives it; its sides and its tilt are left alone
+    pub head_nod: f32,
     /// How much of a lean the spine and hips take before the legs bend
     /// (0 = the legs only, 1 = all they can)
     pub spine_lean: f32,
@@ -168,9 +179,11 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             ifacialmocap: Phone { enabled: false, ip: String::new(), port: 49983 },
+            ifacialmocap_remove_smile: 0.0,
             steamvr: false,
             telemetry: Phone { enabled: false, ip: String::new(), port: super::telemetry::POSE_PORT },
             telemetry_scale: 1.0,
+            telemetry_brows: 0.6,
             telemetry_feel: VrFeel::default(),
             steamvr_feel: VrFeel::default(),
             leap: false,
@@ -187,6 +200,7 @@ impl Default for Config {
             assign: Assign::default(),
             mirror: false,
             head_strength: 1.0,
+            head_nod: 1.0,
             spine_lean: 1.0,
             torso_follow: 0.25,
             smoothing: 0.5,
@@ -239,7 +253,7 @@ impl Default for VrFeel {
 }
 
 fn without_live(c: &Config) -> Config {
-    Config { leap_height: 0.0, leap_forward: 0.0, telemetry_scale: 0.0, telemetry_feel: VrFeel::default(), steamvr_feel: VrFeel::default(), mirror: false, head_strength: 0.0, spine_lean: 0.0, torso_follow: 0.0, smoothing: 0.0, ..c.clone() }
+    Config { ifacialmocap_remove_smile: 0.0, leap_height: 0.0, leap_forward: 0.0, telemetry_scale: 0.0, telemetry_brows: 0.0, telemetry_feel: VrFeel::default(), steamvr_feel: VrFeel::default(), mirror: false, head_strength: 0.0, head_nod: 0.0, spine_lean: 0.0, torso_follow: 0.0, smoothing: 0.0, ..c.clone() }
 }
 
 /// New settings: kept, saved, and the inputs restarted with them (when
@@ -274,7 +288,7 @@ mod tests {
         assert_eq!(OwnAssign::default().over(&all), all);
         // Its own arms (the controller) and no face; the rest as every Puppet's
         let mut own = OwnAssign::default();
-        own.0[3] = pick_from("Controller");
+        own.0[4] = pick_from("Controller");
         own.0[0] = pick_from("off");
         let mine = own.over(&all);
         assert_eq!((mine.arms, mine.expressions, mine.head_turn), (Pick::Only(Source::Controller), Pick::Off, Pick::Auto));
@@ -284,6 +298,21 @@ mod tests {
 
     use super::*;
     use crate::tracking::Source;
+
+    #[test]
+    fn the_smile_slider_does_not_restart_the_phone() {
+        let c = Config::default();
+        assert_eq!(without_live(&c), without_live(&Config { ifacialmocap_remove_smile: 0.4, ..c.clone() }));
+    }
+
+    #[test]
+    fn the_nod_slider_does_not_restart_the_inputs() {
+        let c = Config::default();
+        assert_eq!(without_live(&c), without_live(&Config { head_nod: 0.4, ..c.clone() }));
+        // A file from before it: all of the nod
+        let old: Config = serde_json::from_str(r#"{"head_strength":0.58}"#).unwrap();
+        assert_eq!(old.head_nod, 1.0);
+    }
 
     #[test]
     fn settings_survive_the_file() {

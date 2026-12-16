@@ -125,6 +125,7 @@ struct Params {
     outline_boil: Ptr,
     time: Ptr,
     glb_fade: Ptr,
+    block_size: Ptr,
     tile_map: Ptr,
     uv_place: Ptr,
     tile_mix: Ptr,
@@ -132,7 +133,12 @@ struct Params {
     env_strength: Ptr,
     env_flat: Ptr,
     env_turn: Ptr,
-    env_light: Ptr,
+    env_mode: Ptr,
+    env_steps: Ptr,
+    env_soft: Ptr,
+    env_size: Ptr,
+    env_color: Ptr,
+    env_gloss: Ptr,
     emissive: Ptr,
     emissive_tex: Ptr,
     use_emissive: Ptr,
@@ -155,8 +161,10 @@ pub struct Reflection {
     pub strength: f32,
     pub flat: bool,
     pub turn: f32,
-    /// As light (the picture lights the avatar, no gloss), or as a mirror
-    pub light: bool,
+    /// How it shows: puppet.effect's env_mode
+    pub mode: f32,
+    /// Its cartoon looks' settings: tones, edges, size, colour, gloss only
+    pub drawn: [f32; 5],
 }
 
 thread_local! {
@@ -216,7 +224,9 @@ impl Shader {
     /// The template with `style_code` in it. Call on the graphics thread.
     pub fn compile(style_code: &str) -> Result<Shader, String> {
         let api = obs::api();
-        let effect = create_effect(&TEMPLATE.replace("/* STYLE_CODE */", style_code), c"puppet.effect")?;
+        // (PLAIN_STYLE finishes nothing)
+        let finish = if style_code.contains("float4 finish_styles(") { "" } else { crate::styles::NO_FINISH };
+        let effect = create_effect(&TEMPLATE.replace("/* STYLE_CODE */", &format!("{style_code}{finish}")), c"puppet.effect")?;
         let p = |n| param(effect, n);
         let params = Params {
             mvp: p("mvp"),
@@ -242,6 +252,7 @@ impl Shader {
             outline_boil: p("outline_boil"),
             time: p("time"),
             glb_fade: p("glb_fade"),
+            block_size: p("block_size"),
             tile_map: p("tile_map"),
             uv_place: p("uv_place"),
             tile_mix: p("tile_mix"),
@@ -249,7 +260,12 @@ impl Shader {
             env_strength: p("env_strength"),
             env_flat: p("env_flat"),
             env_turn: p("env_turn"),
-            env_light: p("env_light"),
+            env_mode: p("env_mode"),
+            env_steps: p("env_steps"),
+            env_soft: p("env_soft"),
+            env_size: p("env_size"),
+            env_color: p("env_color"),
+            env_gloss: p("env_gloss"),
             emissive: p("emissive"),
             emissive_tex: p("emissive_tex"),
             use_emissive: p("use_emissive"),
@@ -297,13 +313,17 @@ impl Shader {
             (api.gs_effect_set_vec4)(p.outline_color, &v.frame.outline_color);
             (api.gs_effect_set_float)(p.outline_jitter, v.frame.outline_jitter);
             (api.gs_effect_set_float)(p.outline_boil, v.frame.outline_boil);
+            (api.gs_effect_set_float)(p.block_size, v.frame.pixels);
             (api.gs_effect_set_float)(p.time, v.time);
             if let Some(r) = v.reflection.filter(|r| !r.texture.is_null() && r.strength > 0.0) {
                 (api.gs_effect_set_texture)(p.env, r.texture);
                 (api.gs_effect_set_float)(p.env_strength, r.strength);
                 (api.gs_effect_set_float)(p.env_flat, if r.flat { 1.0 } else { 0.0 });
                 (api.gs_effect_set_float)(p.env_turn, r.turn);
-                (api.gs_effect_set_float)(p.env_light, if r.light { 1.0 } else { 0.0 });
+                (api.gs_effect_set_float)(p.env_mode, r.mode);
+                for (param, v) in [p.env_steps, p.env_soft, p.env_size, p.env_color, p.env_gloss].into_iter().zip(r.drawn) {
+                    (api.gs_effect_set_float)(param, v);
+                }
             }
             self.set_uniforms(v.frame);
         }
@@ -520,6 +540,7 @@ fn upload_looks(model: &Model, textures: usize) -> (Vec<Ptr>, Vec<Material>) {
 fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
     let api = obs::api();
     let mut meshes = Vec::new();
+    let straight = crate::blocks::straighten(model);
     for (prim, p) in model.primitives.iter().enumerate() {
         let n = p.positions.len();
         let points: Vec<[f32; 4]> = p.positions.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect();
@@ -537,8 +558,9 @@ fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
             // from torso (0) to leg (6) it would pass through 1–5
             // TEXCOORD4: where it is at rest (a gradient runs along it, fixed on the body)
             // TEXCOORD5: the outline's normals (outline_normals)
-            (*data).num_tex = 6;
-            let tv = obs_copy(&[0, 1, 2, 3, 4, 5].map(|i| obs::TVertArray { width: if i == 0 { 2 } else { 4 }, array: std::ptr::null_mut() }));
+            // TEXCOORD6: where it is on its bone (blocks.rs: a style's big pixels)
+            (*data).num_tex = 7;
+            let tv = obs_copy(&[0, 1, 2, 3, 4, 5, 6].map(|i| obs::TVertArray { width: if i == 0 { 2 } else { 4 }, array: std::ptr::null_mut() }));
             // Where its material's texture placement puts them
             (*tv).array = obs_copy(&placed_uvs(&p.uvs, model.materials[p.material].uv)) as *mut _;
             for group in 0..3 {
@@ -547,6 +569,7 @@ fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
             }
             (*tv.add(4)).array = obs_copy(&points) as *mut _;
             (*tv.add(5)).array = obs_copy(&outline_normals(&normals, &welded)) as *mut _;
+            (*tv.add(6)).array = obs_copy(&crate::blocks::grid(p, &straight, model)) as *mut _;
             (*data).tvarray = tv;
             // Dynamic: re-posed every frame (update_vertices)
             (api.gs_vertexbuffer_create)(data, obs::GS_DYNAMIC)

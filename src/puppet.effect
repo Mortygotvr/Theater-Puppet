@@ -29,6 +29,8 @@ uniform float outline_boil;
 uniform float time;
 // How much of its GLB shows (0â€“1): below 1 it dissolves, pixel by pixel
 uniform float glb_fade;
+// Big pixels (a style's `pixels`): how big, in metres on the body (0: none)
+uniform float block_size;
 // A tile crossfading (remote.rs): the tile before, where the UVs' tile maps
 // to (uv * xy + zw), and how far the new one has come in (1 = all of it)
 uniform float4 tile_map;
@@ -43,9 +45,18 @@ uniform float4 uv_place;
 uniform float env_strength;
 uniform float env_flat;
 uniform float env_turn;
-// As light (1: the picture lights the avatar from all around, as Blender's
-// world does: no gloss) or as a mirror (0)
-uniform float env_light;
+// How it shows: 0 a mirror, 1 light (it lights the avatar from all around, as
+// Blender's world does: no gloss), and a cartoon's: 2 light in flat steps, 3
+// one flat colour, 4 a mirror of flat shapes, 5 the avatar's edges, 6 streaks
+uniform float env_mode;
+// The cartoon ones': how many tones, how soft their edges (0-1), how much they
+// cover (0-1), how colourful (1: as it is), and how much they keep to shiny
+// materials (0: on every one)
+uniform float env_steps;
+uniform float env_soft;
+uniform float env_size;
+uniform float env_color;
+uniform float env_gloss;
 // The material's other maps (glTF's): what it gives off (colour x texture),
 // its normal map (tangent space, +Y up) and its gloss (metalness, roughness,
 // x the metallic-roughness texture's blue and green). use_*: has that texture
@@ -106,11 +117,20 @@ struct VertIn {
 	float4 pos  : POSITION;
 	float3 norm : NORMAL;
 	float2 uv   : TEXCOORD0;
+	// Its body part (PartIn's), not used here but declared: OBS gives
+	// TEXCOORDs their buffers counting up from 0 and stops at the first one
+	// missing; those after it all read the posed position instead
+	float4 part0 : TEXCOORD1;
+	float4 part1 : TEXCOORD2;
+	float4 part2 : TEXCOORD3;
 	// Where it is at rest (a gradient runs along it)
 	float4 rest : TEXCOORD4;
 	// The outline's normal: averaged where vertices share a place (a
 	// flat-shaded mesh's outline stays whole)
 	float4 outline_norm : TEXCOORD5;
+	// Where it is on its bone: at rest, its limbs straight (blocks.rs), and
+	// (w) how far its texture goes on around it, metres
+	float4 grid : TEXCOORD6;
 };
 
 struct VertOut {
@@ -119,6 +139,7 @@ struct VertOut {
 	float3 norm : TEXCOORD1;
 	float3 wpos : TEXCOORD2;
 	float3 rest : TEXCOORD3;
+	float4 grid : TEXCOORD4;
 };
 
 struct Surface {
@@ -132,6 +153,8 @@ struct Surface {
 	float2 uv;
 	// The pixel, in the source's pixels from the top left
 	float2 screen;
+	// Which big pixel of its side of the body it's in (no big pixels: as screen)
+	float2 cell;
 	// Seconds, for styles that move
 	float time;
 	// Its gloss (0â€“1), as Blender's Principled BSDF: metalness and roughness
@@ -190,6 +213,7 @@ VertOut VSPuppet(VertIn v)
 	o.norm = v.norm;
 	o.wpos = v.pos.xyz;
 	o.rest = v.rest.xyz;
+	o.grid = v.grid;
 	return o;
 }
 
@@ -207,6 +231,10 @@ float3 mapped_normal(float3 n, float3 wpos, float2 uv, float3 m)
 	float3 t = dp2perp * duv1.x + dp1perp * duv2.x;
 	float3 b = dp2perp * duv1.y + dp1perp * duv2.y;
 	float inv = rsqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
+	// (ddy goes down the picture in Direct3D, up in OpenGL: without this,
+	// what's carved looked raised)
+	if (dot(cross(dp1, dp2), n) < 0.0)
+		inv = -inv;
 	m.xy *= normal_scale;
 	float3 mapped = normalize(t * inv * m.x - b * inv * m.y + n * m.z);
 	return normalize(lerp(n, mapped, saturate(use_normal)));
@@ -228,6 +256,92 @@ float3 env_at(float3 r)
 	return env.Sample(env_sampler, at).rgb;
 }
 
+// The picture around direction `n`, softened over `wide`
+float3 env_around(float3 n, float wide)
+{
+	float3 t = normalize(cross(abs(n.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), n)) * wide;
+	float3 b = cross(n, t);
+	float3 sky = env_at(n) * 2.0;
+	sky += env_at(normalize(n + t));
+	sky += env_at(normalize(n - t));
+	sky += env_at(normalize(n + b));
+	sky += env_at(normalize(n - b));
+	sky += env_at(normalize(n + (t + b) * 0.71));
+	sky += env_at(normalize(n + (t - b) * 0.71));
+	sky += env_at(normalize(n - (t + b) * 0.71));
+	sky += env_at(normalize(n - (t - b) * 0.71));
+	return sky / 10.0;
+}
+
+// The whole picture's colour, about: the same wherever it's asked
+float3 env_all()
+{
+	float3 a = env_around(float3(0.0, 0.98, 0.199), 0.9) + env_around(float3(0.0, 0.199, 0.98), 0.9) + env_around(float3(0.0, 0.199, -0.98), 0.9);
+	return (a + env_around(float3(0.98, 0.199, 0.0), 0.9) + env_around(float3(-0.98, 0.199, 0.0), 0.9)) / 5.0;
+}
+
+// One of the 14 ways env_blob looks: the picture's colour there, about (the
+// same for every pixel)
+float3 env_side(float3 d)
+{
+	float3 t = float3(d.z, d.x, d.y) * 0.35;
+	return (env_at(normalize(d + t)) + env_at(normalize(d - t)) + env_at(normalize(d + t.zxy)) + env_at(normalize(d - t.zxy))) * 0.25;
+}
+
+// The picture towards `n` as a few broad colours melting into each other, the
+// more apart the higher `apart`: no cloud's edge or leaf is left in it, so
+// what's cut out of it has clean, round edges
+float3 env_blob(float3 n, float apart)
+{
+	float3 sum = float3(0.0, 0.0, 0.0);
+	float total = 0.0;
+	for (int i = 0; i < 14; i++) {
+		float3 d = float3(0.0, 0.0, 0.0);
+		if (i < 8) {
+			d.x = fmod(float(i), 2.0) < 0.5 ? 0.577 : -0.577;
+			d.y = fmod(float(i), 4.0) < 1.5 ? 0.577 : -0.577;
+			d.z = i < 4 ? 0.577 : -0.577;
+		} else {
+			float way = fmod(float(i), 2.0) < 0.5 ? 1.0 : -1.0;
+			if (i < 10)
+				d.x = way;
+			else if (i < 12)
+				d.y = way;
+			else
+				d.z = way;
+		}
+		float w = exp((dot(n, d) - 1.0) * apart);
+		sum += env_side(d) * w;
+		total += w;
+	}
+	return sum / total;
+}
+
+// As colourful as asked
+float3 env_colour(float3 c)
+{
+	float grey = dot(c, float3(0.299, 0.587, 0.114));
+	return max(lerp(float3(grey, grey, grey), c, env_color), float3(0.0, 0.0, 0.0));
+}
+
+// `c` in flat tones: its brightness in steps, its colour kept
+float3 env_cel(float3 c)
+{
+	c = env_colour(c);
+	float v = max(c.r, max(c.g, c.b));
+	float x = v * max(env_steps, 1.0);
+	float edge = 0.02 + env_soft * 0.48;
+	float tone = (floor(x) + smoothstep(0.5 - edge, 0.5 + edge, frac(x))) / max(env_steps, 1.0);
+	return c * (tone / max(v, 0.001));
+}
+
+// `c` as bright as it goes, for shapes that should read on any colour
+float3 env_bright(float3 c)
+{
+	c = env_colour(c);
+	return lerp(c / max(max(c.r, max(c.g, c.b)), 0.001), float3(1.0, 1.0, 1.0), 0.15);
+}
+
 // A hue (turns) at full colour, a little lifted (as colorfx.rs's)
 float3 rainbow_hue(float h)
 {
@@ -244,6 +358,52 @@ float2 own_uv(float2 uv)
 
 float4 PSPuppet(VertOut v) : TARGET
 {
+	// (How these change across the picture is asked of the surface as it is,
+	// not of its big pixels)
+	float3 real_pos = v.wpos;
+	float2 real_uv = own_uv(v.uv);
+	float2 cell = v.pos.xy;
+	// Big pixels: everything below is the surface's at the middle of the big
+	// pixel this one is in. They're squares on the side of the body it's on
+	// (front, side or top), fixed on its bone
+	float3 gx = ddx(v.grid.xyz);
+	float3 gy = ddy(v.grid.xyz);
+	float2 ux = ddx(v.uv);
+	float2 uy = ddy(v.uv);
+	float3 nx = ddx(v.norm);
+	float3 ny = ddy(v.norm);
+	float3 wx = ddx(v.wpos);
+	float3 wy = ddy(v.wpos);
+	float3 rx = ddx(v.rest);
+	float3 ry = ddy(v.rest);
+	if (block_size > 0.0) {
+		float3 side = abs(cross(gx, gy));
+		float2 g = v.grid.xy;
+		float2 dx = gx.xy;
+		float2 dy = gy.xy;
+		if (side.x > side.z && side.x >= side.y) {
+			g = v.grid.zy;
+			dx = gx.zy;
+			dy = gy.zy;
+		} else if (side.y > side.z) {
+			g = v.grid.xz;
+			dx = gx.xz;
+			dy = gy.xz;
+		}
+		cell = floor(g / block_size);
+		float2 d = (cell + 0.5) * block_size - g;
+		// How many pixels of the picture away that middle is
+		float det = dx.x * dy.y - dx.y * dy.x;
+		if (abs(det) > 1e-14) {
+			float2 m = float2(d.x * dy.y - d.y * dy.x, dx.x * d.y - dx.y * d.x) / det;
+			// No further than its texture goes: past a seam is another part's
+			m *= saturate(v.grid.w / max(length(gx * m.x + gy * m.y), 1e-6));
+			v.uv += ux * m.x + uy * m.y;
+			v.norm += nx * m.x + ny * m.y;
+			v.wpos += wx * m.x + wy * m.y;
+			v.rest += rx * m.x + ry * m.y;
+		}
+	}
 	float4 t = texel(v.uv);
 	// The other maps, read here in the order they're declared, on the mesh's own UVs
 	float2 ouv = own_uv(v.uv);
@@ -277,13 +437,13 @@ float4 PSPuppet(VertOut v) : TARGET
 	// as that side. Which side, by the triangle itself, turned to the camera:
 	// a smooth normal grazing a silhouette stays as it is
 	float3 n0 = normalize(v.norm);
-	float3 face = cross(ddx(v.wpos), ddy(v.wpos));
-	float3 to_eye = eye.xyz - v.wpos;
+	float3 face = cross(wx, wy);
+	float3 to_eye = eye.xyz - real_pos;
 	if (dot(face, to_eye) < 0.0)
 		face = -face;
 	if (dot(face, face) > 1e-20 && dot(n0, face) < 0.0)
 		n0 = -n0;
-	s.normal = mapped_normal(n0, v.wpos, ouv, nmap);
+	s.normal = mapped_normal(n0, real_pos, real_uv, nmap);
 	float3 mr = lerp(float3(1.0, 1.0, 1.0), mrmap, saturate(use_mr));
 	s.metallic = saturate(metallic * mr.b);
 	s.roughness = saturate(roughness * mr.g);
@@ -293,6 +453,7 @@ float4 PSPuppet(VertOut v) : TARGET
 	s.view = normalize(eye.xyz - v.wpos);
 	s.uv = v.uv;
 	s.screen = v.pos.xy;
+	s.cell = cell;
 	s.time = time;
 	float4 c = style(s);
 	// What it gives off, over whatever the style made (Blender's emission)
@@ -315,31 +476,68 @@ float4 PSPuppet(VertOut v) : TARGET
 		c.rgb = c.rgb * (1.0 - fres) + coat_light * fres;
 	}
 	if (env_strength > 0.0) {
-		if (env_light > 0.5) {
+		float3 n = s.normal;
+		float ndv = saturate(dot(n, s.view));
+		// As much as the material is smooth: all of it up to roughness 0.4,
+		// none at 1 (matte); its coat reflects by its own roughness
+		float polish = saturate((1.0 - s.roughness) / 0.6);
+		polish = max(polish, saturate(coat) * saturate((1.0 - coat_roughness) / 0.6));
+		// (The drawn looks go on every material, as much as asked)
+		float drawn = saturate(env_strength) * lerp(1.0, polish, env_gloss);
+		// Half the width of their edges
+		float soft = 0.01 + env_soft * 0.3;
+		if (env_mode < 0.5) {
+			// A mirror, over the style's colour: some everywhere, more at grazing angles
+			float3 e = env_at(reflect(-s.view, n));
+			float grazing = 0.25 + 0.75 * pow(1.0 - ndv, 3.0);
+			c.rgb = lerp(c.rgb, e, saturate(env_strength * grazing) * polish);
+		} else if (env_mode < 1.5) {
 			// The picture as light: what each side of it faces, softened (the
 			// sky around the normal, averaged), lights the material's colour,
 			// added to the style's: a blue sky tints the top blue, a sunset
 			// warms one side. No gloss
-			float3 n = s.normal;
-			float3 t = normalize(cross(abs(n.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), n));
-			float3 b = cross(n, t);
-			float3 sky = env_at(n) * 2.0;
-			sky += env_at(normalize(n + t * 0.9));
-			sky += env_at(normalize(n - t * 0.9));
-			sky += env_at(normalize(n + b * 0.9));
-			sky += env_at(normalize(n - b * 0.9));
-			sky += env_at(normalize(n + (t + b) * 0.64));
-			sky += env_at(normalize(n + (t - b) * 0.64));
-			sky += env_at(normalize(n - (t + b) * 0.64));
-			sky += env_at(normalize(n - (t - b) * 0.64));
-			c.rgb += s.albedo.rgb * sky / 10.0 * env_strength;
+			c.rgb += s.albedo.rgb * env_around(n, 0.9) * env_strength;
+		} else if (env_mode < 2.5) {
+			// The same light in flat steps, as a cartoon's shading: over the
+			// style's colour, against the sky's own brightness, so it shades
+			// and tints but never burns out
+			float3 all = env_all();
+			float3 tone = env_cel(env_blob(n, 4.0) / max(max(all.r, max(all.g, all.b)) * 1.2, 0.02));
+			// (Half its colour: a tint on the shading, not paint)
+			float grey = max(tone.r, max(tone.g, tone.b));
+			tone = lerp(float3(grey, grey, grey), tone, 0.5);
+			c.rgb *= lerp(float3(1.0, 1.0, 1.0), clamp(tone, 0.3, 1.15), saturate(env_strength));
+		} else if (env_mode < 3.5) {
+			// Flat: the whole avatar in the sky's overall colour, no shape to
+			// it. The colour only: a dark sky doesn't darken it
+			float3 all = env_colour(env_all());
+			c.rgb *= lerp(float3(1.0, 1.0, 1.0), all / max(max(all.r, max(all.g, all.b)), 0.001), saturate(env_strength));
+		} else if (env_mode < 4.5) {
+			// A cartoon's mirror: the sky's bright shapes only, blurred into
+			// blobs, in flat colours with clean edges
+			// (Bright for this sky: a night one has its shapes too)
+			float3 all = env_all();
+			float3 e = env_blob(reflect(-s.view, n), 10.0) / max(max(all.r, max(all.g, all.b)) * 1.3, 0.02);
+			float bright = dot(e, float3(0.299, 0.587, 0.114));
+			float at = 1.0 - env_size;
+			c.rgb = lerp(c.rgb, env_cel(e), smoothstep(at - soft, at + soft, bright) * drawn);
+		} else if (env_mode < 5.5) {
+			// A band along the avatar's edges, each in the colour of the sky behind it
+			float at = 1.0 - env_size * 0.8;
+			c.rgb = lerp(c.rgb, env_bright(env_around(n, 0.9)), smoothstep(at - soft, at + soft, 1.0 - ndv) * drawn);
 		} else {
-			// The reflection, over the style's colour: some everywhere, more at grazing angles
-			float3 e = env_at(reflect(-s.view, s.normal));
-			float grazing = 0.25 + 0.75 * pow(1.0 - saturate(dot(s.normal, s.view)), 3.0);
-			c.rgb = lerp(c.rgb, e, saturate(env_strength * grazing));
+			// Two slanted streaks, as a cartoon draws glass and shiny things
+			float3 across = normalize(cross(float3(0.0, 1.0, 0.0), s.view) + float3(1e-5, 0.0, 0.0));
+			float3 up = cross(s.view, across);
+			float slant = dot(n, across) * -0.6 + dot(n, up) * 0.8;
+			float wide = env_size * 0.35;
+			float streak = 1.0 - smoothstep(wide - soft * 0.5, wide + soft * 0.5, abs(slant - 0.35));
+			float thin = 1.0 - smoothstep(wide * 0.3 - soft * 0.5, wide * 0.3 + soft * 0.5, abs(slant - 0.35 - wide * 1.8));
+			c.rgb = lerp(c.rgb, env_bright(env_all()), max(streak, thin) * drawn);
 		}
 	}
+	// What a style does to the finished picture (8-Bit: its palette)
+	c = finish_styles(s, c);
 	// (Every map kept: see keep_maps)
 	c.rgb += (emitted + nmap + mrmap) * keep_maps;
 	// Opaque and cut-out materials are solid where they're drawn

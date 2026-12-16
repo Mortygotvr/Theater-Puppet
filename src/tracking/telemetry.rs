@@ -11,7 +11,13 @@
 //! port 7500, 56 bytes:  u32 device | u32 role | 12 x f32: its 3x4 pose
 //!   roles: 1 headset, 2 left hand, 3 right hand, 4 hips, 5 left foot, 6 right foot, 7 chest
 //! port 7501, 376 bytes: u32 hand (0 left, 1 right) | 31 x (3 x f32): SteamVR's hand skeleton's joints
+//! port 7502, 40 bytes:  u32 1 (version) | u32 eyes seen (0 / 1) | 2 x (3 x f32): each eye's gaze
+//!   | 2 x f32: each lid, 0 closed, 0.75 open at rest, 1 wide (left, then right)
+//!   (asked with 0x01 0x02: 48 bytes, u32 2, and at the end 2 x f32: each eye's squint)
 //! ```
+//!
+//! Theater Frame (on a Steam Frame itself) sends all three; VRtoUnity, on
+//! the PC SteamVR runs on, the first two.
 //!
 //! Poses are SteamVR's (metres, Y up, the headset looking along -Z), read as
 //! steamvr.rs reads its own.
@@ -95,6 +101,36 @@ fn calibrated(c: &Calibration, role: usize, m: &[[f32; 4]; 3]) -> Target {
 
 pub const POSE_PORT: u16 = 7500;
 const SKELETON_PORT_OFFSET: u16 = 1;
+const EYES_PORT_OFFSET: u16 = 2;
+/// How far an eye turns, degrees, for a whole eyeLook shape
+const LOOK_FULL: f32 = 45.0;
+
+/// An eye packet: the eyes' shapes (`tracking::ARKIT`'s first 14); None:
+/// not one, or the eyes aren't seen (the headset off)
+fn parse_eyes(packet: &[u8]) -> Option<[f32; super::EYE_SHAPES]> {
+    let values = match (packet.len(), packet.get(..8)?) {
+        (40, [0, 0, 0, 1, 0, 0, 0, 1]) => 8,
+        (48, [0, 0, 0, 2, 0, 0, 0, 1]) => 10,
+        _ => return None,
+    };
+    let v: [f32; 10] = std::array::from_fn(|i| if i < values { f32::from_be_bytes(packet[8 + i * 4..12 + i * 4].try_into().unwrap_or_default()) } else { 0.0 });
+    if !v.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut out = [0.0; super::EYE_SHAPES];
+    for (eye, shapes) in out.chunks_exact_mut(super::EYE_SHAPES / 2).enumerate() {
+        // From the head: X right, Y up, -Z ahead
+        let [x, y, z] = [v[eye * 3], v[eye * 3 + 1], v[eye * 3 + 2]];
+        let right = x.atan2(-z).to_degrees() / LOOK_FULL;
+        let up = y.atan2(x.hypot(z)).to_degrees() / LOOK_FULL;
+        // In is toward the nose: the left eye's right
+        let inward = if eye == 0 { right } else { -right };
+        let lid = v[6 + eye];
+        // ARKIT's order: blink, look down, in, out, up, squint, wide
+        shapes.copy_from_slice(&[1.0 - lid / 0.75, -up, inward, -inward, up, v[8 + eye], (lid - 0.75) / 0.25].map(|v| v.clamp(0.0, 1.0)));
+    }
+    Some(out)
+}
 
 /// A pose packet: (role, pose)
 fn parse_pose(packet: &[u8]) -> Option<(u32, [[f32; 4]; 3])> {
@@ -170,13 +206,17 @@ pub fn restart(config: &Config) {
         }
         let pose_port = if server.port == 0 { POSE_PORT } else { server.port };
         let skeleton_port = pose_port + SKELETON_PORT_OFFSET;
-        let (Ok(poses), Ok(skeletons)) = (UdpSocket::bind(("0.0.0.0", 0)), UdpSocket::bind(("0.0.0.0", 0))) else {
+        let eyes_port = pose_port.saturating_add(EYES_PORT_OFFSET);
+        let open = || UdpSocket::bind(("0.0.0.0", 0));
+        let (Ok(poses), Ok(skeletons), Ok(eyes)) = (open(), open(), open()) else {
             return super::set_status(Source::Telemetry, "can't open a network port");
         };
         let _ = poses.set_nonblocking(true);
         let _ = skeletons.set_nonblocking(true);
+        let _ = eyes.set_nonblocking(true);
+        let mut eyes_seen: Option<Instant> = None;
         super::set_status(Source::Telemetry, format!("asking {ip}:{pose_port}"));
-        crate::log(&format!("[Puppet] 🥽 VR telemetry: asking {ip}:{pose_port} (poses) and :{skeleton_port} (fingers)"));
+        crate::log(&format!("[Puppet] 🥽 VR telemetry: asking {ip}:{pose_port} (poses), :{skeleton_port} (fingers) and :{eyes_port} (eyes)"));
         let mut pinged: Option<Instant> = None;
         let mut room: Option<Room> = None;
         // Each role's last pose and when (index: the role)
@@ -190,6 +230,7 @@ pub fn restart(config: &Config) {
             if pinged.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                 let _ = poses.send_to(&[1], (ip.as_str(), pose_port));
                 let _ = skeletons.send_to(&[1], (ip.as_str(), skeleton_port));
+                let _ = eyes.send_to(&[1, 2], (ip.as_str(), eyes_port));
                 pinged = Some(Instant::now());
             }
             let mut headset = None;
@@ -210,6 +251,14 @@ pub fn restart(config: &Config) {
                     fingers[hand] = Some((curls(&joints), Instant::now()));
                 }
             }
+            while let Ok((len, _)) = eyes.recv_from(&mut buf) {
+                got = true;
+                if let Some(shapes) = parse_eyes(&buf[..len]) {
+                    eyes_seen = Some(Instant::now());
+                    super::set_eyes(Source::Telemetry, shapes);
+                }
+            }
+            let with_eyes = if eyes_seen.is_some_and(|t| t.elapsed() < super::FRESH) { ", eyes" } else { "" };
             // A frame for each new headset pose
             let Some(head) = headset else {
                 if !got {
@@ -249,7 +298,7 @@ pub fn restart(config: &Config) {
                 if with_fingers > 0 {
                     super::set_hands(Source::Telemetry, hands);
                 }
-                super::set_status(Source::Telemetry, format!("calibrated: the headset, {controllers} controller(s) ({with_fingers} with fingers), {trackers} tracker(s)"));
+                super::set_status(Source::Telemetry, format!("calibrated: the headset, {controllers} controller(s) ({with_fingers} with fingers), {trackers} tracker(s){with_eyes}"));
                 continue;
             }
             // Not calibrated: where you stand and face when it starts is the avatar's place and forward
@@ -280,7 +329,7 @@ pub fn restart(config: &Config) {
             if with_fingers > 0 {
                 super::set_hands(Source::Telemetry, hands);
             }
-            super::set_status(Source::Telemetry, format!("receiving the headset, {controllers} controller(s) ({with_fingers} with fingers), {trackers} tracker(s)"));
+            super::set_status(Source::Telemetry, format!("receiving the headset, {controllers} controller(s) ({with_fingers} with fingers), {trackers} tracker(s){with_eyes}"));
             if !received {
                 received = true;
                 crate::log("[Puppet] 🥽 VR telemetry: receiving");
@@ -332,6 +381,35 @@ mod tests {
         assert_eq!(twice.head.unwrap().position, Vec3::new(0.0, 1.0, 0.0));
         assert!((twice.left_hand.unwrap().position - Vec3::new(0.4, 0.6, 0.6)).length() < 1e-6);
         assert_eq!(scaled(body, 1.0), body);
+    }
+
+    #[test]
+    fn an_eye_packet_gives_shapes() {
+        let packet = |seen: u32, v: [f32; 8]| {
+            let mut p = 1u32.to_be_bytes().to_vec();
+            p.extend(seen.to_be_bytes());
+            v.iter().for_each(|v| p.extend(v.to_be_bytes()));
+            p
+        };
+        let (s, c) = 15f32.to_radians().sin_cos();
+        // Both 15 degrees to the user's right; the left lid closed, the right wide
+        let e = parse_eyes(&packet(1, [s, 0.0, -c, s, 0.0, -c, 0.0, 1.0])).unwrap();
+        let at = |name: &str| e[super::super::arkit_index(name).unwrap()];
+        assert!((at("eyeLookInLeft") - 1.0 / 3.0).abs() < 1e-3 && (at("eyeLookOutRight") - 1.0 / 3.0).abs() < 1e-3, "{e:?}");
+        assert_eq!((at("eyeLookOutLeft"), at("eyeLookInRight"), at("eyeLookUpLeft")), (0.0, 0.0, 0.0));
+        assert_eq!((at("eyeBlinkLeft"), at("eyeWideLeft"), at("eyeBlinkRight"), at("eyeWideRight")), (1.0, 0.0, 0.0, 1.0));
+        // Up, the lids at rest
+        let e = parse_eyes(&packet(1, [0.0, s, -c, 0.0, s, -c, 0.75, 0.75])).unwrap();
+        assert!((e[4] - 1.0 / 3.0).abs() < 1e-3 && e[1] == 0.0 && e[0] == 0.0 && e[6] == 0.0, "{e:?}");
+        assert!(parse_eyes(&packet(0, [0.0; 8])).is_none(), "the headset off");
+        // Version 2: the squints
+        let mut p = packet(1, [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.75, 0.75]);
+        p[3] = 2;
+        p.extend(0.25f32.to_be_bytes());
+        p.extend(0.5f32.to_be_bytes());
+        let e = parse_eyes(&p).unwrap();
+        assert_eq!((e[5], e[12]), (0.25, 0.5));
+        assert!(parse_eyes(&[0; 12]).is_none());
     }
 
     #[test]

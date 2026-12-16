@@ -686,8 +686,10 @@ fn material(m: gltf::Material) -> Material {
         }
     }
     // MToon's shadow colour (Theater Rig's shade_color), times the texture
-    // like the base colour; a plain GLB gets a darker base colour
-    let mut shade = rgb("shade_color").unwrap_or([color[0] * 0.7, color[1] * 0.7, color[2] * 0.7]);
+    // like the base colour; a plain GLB gets a darker base colour. So does a
+    // black one: MToon's default, a shade nobody picked (a white hand had
+    // ink for a shadow)
+    let mut shade = rgb("shade_color").filter(|s| s.iter().any(|c| *c > 0.0)).unwrap_or([color[0] * 0.7, color[1] * 0.7, color[2] * 0.7]);
     // glTF factors are linear; the textures, and the shading here, are sRGB
     for c in color[..3].iter_mut().chain(shade.iter_mut()) {
         *c = linear_to_srgb(*c);
@@ -698,7 +700,10 @@ fn material(m: gltf::Material) -> Material {
         gltf::material::AlphaMode::Blend => Alpha::Blend,
     };
     let brightness = |c: &[f32]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let shade_ratio = (brightness(&shade) / brightness(&color[..3]).max(1e-4)).clamp(0.0, 1.0);
+    // (Black says nothing of how much darker its shade is: black hair given
+    // another colour gets a plain GLB's)
+    let base = brightness(&color[..3]);
+    let shade_ratio = if base > 1e-4 { (brightness(&shade) / base).clamp(0.0, 1.0) } else { linear_to_srgb(0.7) };
     let uv = pbr
         .base_color_texture()
         .and_then(|t| t.texture_transform())
@@ -939,6 +944,25 @@ mod tests {
         let skin = m.materials.iter().position(|x| x.name == "Wolf3D_Skin").unwrap();
         assert!(giga.binds.contains(&(skin, [0.25, 0.5, 0.75, 0.0])), "{:?}", giga.binds);
         assert_eq!(m.materials[skin].uv, UV_IDENTITY);
+    }
+
+    /// MToon's default shade (black) is none picked: a darker base colour
+    #[test]
+    fn a_black_shade_nobody_picked_is_not_ink() {
+        let read = |color: &str, extras: &str| {
+            let json = format!(r#"{{"asset":{{"version":"2.0"}},"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":{color}}},"extras":{extras}}}]}}"#);
+            let doc = gltf::Gltf::from_slice(json.as_bytes()).unwrap();
+            let m = doc.materials().next().unwrap();
+            material(m)
+        };
+        let near = |a: [f32; 3], b: f32| a.iter().all(|c| (c - linear_to_srgb(b)).abs() < 1e-4);
+        assert!(near(read("[1,1,1,1]", r#"{"shade_color":[0.0,0.0,0.0]}"#).shade, 0.7));
+        // One that was picked stays
+        assert!(near(read("[1,1,1,1]", r#"{"shade_color":[0.2,0.2,0.2]}"#).shade, 0.2));
+        // A black material stays black, and given a colour its shade isn't ink
+        let black = read("[0,0,0,1]", r#"{"shade_color":[0.0,0.0,0.0]}"#);
+        assert!(near(black.shade, 0.0));
+        assert!(recoloured(&black, [0.8, 0.2, 0.2]).shade[0] > 0.6);
     }
 
     #[test]

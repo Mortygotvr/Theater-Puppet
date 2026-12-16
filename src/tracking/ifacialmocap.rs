@@ -109,6 +109,21 @@ pub fn parse_with_place(text: &str) -> Option<(Face, Option<Vec3>)> {
     Some((face, place.filter(|p: &Vec3| p.is_finite())))
 }
 
+/// `amount` of the smile taken off (0 none .. 1 all): a smile up to it is
+/// none, the rest spread back over 0..1, so a resting face the phone sees
+/// smiling is still and a full smile is still a full one
+fn remove_smile(face: &mut Face, amount: f32) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount <= 0.0 {
+        return;
+    }
+    for name in ["mouthSmileLeft", "mouthSmileRight"] {
+        if let Some(i) = super::arkit_index(name) {
+            face.shapes[i] = ((face.shapes[i] - amount) / (1.0 - amount).max(1e-3)).clamp(0.0, 1.0);
+        }
+    }
+}
+
 /// Port `port` for this program alone. Windows lets a program share a UDP
 /// port it opened with another that asks to (VMagicMirror does), and then
 /// only one of them gets the phone's packets: Puppet listened and got
@@ -405,7 +420,7 @@ pub fn restart(config: &Config) {
                 note(&format!("first packet: {len} bytes from {sender}"));
             }
             let text = String::from_utf8_lossy(&buf[..len]);
-            let Some((face, place)) = parse_with_place(&text) else {
+            let Some((mut face, place)) = parse_with_place(&text) else {
                 // Our own start message (the address is this PC's), or a face
                 // lost: not a problem; anything else is said once
                 if &buf[..len] != START && !text.contains("trackingStatus") {
@@ -445,6 +460,8 @@ pub fn restart(config: &Config) {
                 let head = Target { position: Vec3::new(0.0, height * 0.93, 0.0) + (at - rest), rotation: face.head };
                 super::set_body(Source::IFacialMocap, Body { head: Some(head), ..Default::default() });
             }
+            // (Read at each packet: the slider works while it moves)
+            remove_smile(&mut face, super::config::get().ifacialmocap_remove_smile);
             super::set_face(Source::IFacialMocap, face);
             super::set_status(Source::IFacialMocap, "receiving");
             if !received {
@@ -462,6 +479,26 @@ mod tests {
     use crate::tracking::arkit_index;
 
     const SAMPLE: &str = "mouthSmile_R-0|eyeLookOut_L-0|mouthUpperUp_L-11|eyeWide_R-0|mouthClose-8|mouthPucker-4|mouthRollLower-9|eyeBlink_R-7|eyeLookDown_L-17|cheekSquint_R-11|eyeBlink_L-70|tongueOut-0|jawRight-0|eyeLookIn_R-6|cheekSquint_L-11|mouthDimple_L-10|mouthPress_L-4|eyeSquint_L-11|mouthRight-0|mouthShrugLower-9|eyeLookUp_R-0|eyeLookOut_R-0|mouthPress_R-5|cheekPuff-2|jawForward-11|mouthLowerDown_L-9|mouthFrown_L-6|mouthShrugUpper-26|browOuterUp_L-4|browInnerUp-20|mouthDimple_R-10|browDown_R-0|mouthUpperUp_R-10|mouthRollUpper-8|mouthFunnel-12|mouthStretch_R-21|mouthFrown_R-13|eyeLookDown_R-17|jawOpen-12|jawLeft-0|browDown_L-0|mouthSmile_L-0|noseSneer_R-18|mouthLowerDown_R-8|noseSneer_L-21|eyeWide_L-0|mouthStretch_L-21|browOuterUp_R-4|eyeLookIn_L-4|eyeSquint_R-11|eyeLookUp_L-0|mouthLeft-1|=head#-21.488958,-6.038993,-6.6019735,-0.030653415,-0.10287084,-0.6584072|rightEye#6.0297494,2.4403017,0.25649446|leftEye#6.034996,-1.6660284,-0.17520553|";
+
+    #[test]
+    fn a_resting_smile_is_removed_and_a_full_one_kept() {
+        let after = |smile: f32, amount: f32| {
+            let mut f = Face::default();
+            let at = |n: &str| crate::tracking::arkit_index(n).unwrap();
+            f.shapes[at("mouthSmileLeft")] = smile;
+            f.shapes[at("mouthSmileRight")] = smile;
+            f.shapes[at("jawOpen")] = 0.5;
+            remove_smile(&mut f, amount);
+            assert_eq!(f.shapes[at("jawOpen")], 0.5, "only the smile");
+            assert_eq!(f.shapes[at("mouthSmileLeft")], f.shapes[at("mouthSmileRight")]);
+            f.shapes[at("mouthSmileLeft")]
+        };
+        assert_eq!(after(0.3, 0.0), 0.3);
+        assert_eq!(after(0.3, 0.3), 0.0);
+        assert!((after(0.65, 0.3) - 0.5).abs() < 1e-5);
+        assert!((after(1.0, 0.3) - 1.0).abs() < 1e-5);
+        assert_eq!(after(1.0, 1.0), 0.0);
+    }
 
     #[test]
     fn a_packet_is_read() {

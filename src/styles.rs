@@ -35,6 +35,15 @@
 //! redrawn, like hand-drawn animation); the last slot with an outline draws
 //! it.
 //!
+//! `pixels` (metres, 0 = none) is Puppet's too: the avatar in big pixels,
+//! cut along its bones and fixed on them. The style gets the surface (its
+//! texture, normal, light…) at the middle of each; `cell` is which one it is
+//! (float2, whole numbers), for a dither.
+//!
+//! A shader may also have `float4 finish(Surface s, float4 c)`: called last,
+//! on the pixel with everything Puppet adds after the styles in it (what the
+//! material gives off, its coat, the sky), for a palette nothing escapes.
+//!
 //! Ink lines, found in the picture like Blender's Line Art (they catch
 //! silhouettes, hair over the face, folds, and single-sheet hair cards the
 //! outline can't): `lines` (pixels, 0 = none), `lines_color`,
@@ -130,6 +139,8 @@ pub enum Value {
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub uniforms: Vec<(String, Value)>,
+    /// Big pixels on the body (metres; 0 = none)
+    pub pixels: f32,
     pub outline_width: f32,
     pub outline_color: [f32; 4],
     /// 0 = an even line; 1 = its width wanders a lot along the stroke
@@ -223,6 +234,7 @@ impl Style {
         for (key, value) in map {
             let Some(value) = to_value(&value) else { continue };
             match (key.as_str(), &value) {
+                ("pixels", Value::Float(p)) => frame.pixels = p.max(0.0),
                 ("outline_width", Value::Float(w)) => frame.outline_width = *w,
                 ("outline_jitter", Value::Float(j)) => frame.outline_jitter = *j,
                 ("outline_boil", Value::Float(b)) => frame.outline_boil = *b,
@@ -383,9 +395,16 @@ pub fn compose(shaders: &[(usize, &str)]) -> String {
     for (slot, _) in shaders {
         code.push_str(&format!("\tc = {}style(s, c);\n", slot_prefix(*slot)));
     }
+    code.push_str("\treturn c;\n}\nfloat4 finish_styles(Surface s, float4 c)\n{\n");
+    for (slot, _) in shaders.iter().filter(|(_, s)| s.contains("float4 finish(")) {
+        code.push_str(&format!("\tc = {}finish(s, c);\n", slot_prefix(*slot)));
+    }
     code.push_str("\treturn c;\n}\n");
     code
 }
+
+/// `finish_styles` when no style has a `finish`
+pub const NO_FINISH: &str = "float4 finish_styles(Surface s, float4 c)\n{\n\treturn c;\n}\n";
 
 // ---------------------------------------------------------------------------
 // The styles found on disk, reloaded when their files change
@@ -513,6 +532,22 @@ mod tests {
         assert!(code.contains("uniform float L0_threshold;") && code.contains("uniform float4 L1_tint;"));
         assert!(code.contains("float4 L0_style(Surface s, float4 c)") && code.contains("float4 L1_style(Surface s, float4 c)"));
         assert!(!code.contains("L0_saturate") && !code.contains("L1_lerp"));
+    }
+
+    #[test]
+    fn the_eight_bit_style_asks_for_big_pixels() {
+        let style = compile(&Path::new(env!("CARGO_MANIFEST_DIR")).join("styles").join("eight_bit.rhai"), 1).unwrap();
+        assert_eq!((style.id.as_str(), style.name.as_str()), ("eight_bit", "8-Bit"));
+        let mut this = Dynamic::from_map(Map::new());
+        this.write_lock::<Map>().unwrap().insert("settings".into(), Dynamic::from_map(style.defaults.clone()));
+        let frame = style.tick(&mut this, 1.0 / 60.0).unwrap();
+        // Centimetres in its slider, metres here
+        assert!((frame.pixels - 0.015).abs() < 1e-6, "{}", frame.pixels);
+        assert!(!frame.uniforms.iter().any(|(k, _)| k == "pixels"));
+        let code = compose(&[(0, &style.shader)]);
+        assert!(code.contains("float3 L0_to_palette(float3 c, float d, float which)") && code.contains("= L0_nearer("));
+        // Its palette comes last, after the sky and the glow
+        assert!(code.contains("c = L0_finish(s, c);") && !compose(&[]).contains("finish(s, c)"));
     }
 
     #[test]

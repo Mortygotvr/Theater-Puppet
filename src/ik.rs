@@ -316,6 +316,16 @@ pub fn hand_turn(left: bool, fingers: Vec3, palm: Vec3) -> Quat {
     Quat::from_mat3(&(to * from.transpose())).normalize()
 }
 
+/// A head's turn with only `keep` of its up and down (1 all, 0 level). Where
+/// it looks to the side and its tilt stay as they are
+pub fn nod_damped(turn: Quat, keep: f32) -> Quat {
+    if keep >= 1.0 {
+        return turn;
+    }
+    let (yaw, nod, tilt) = turn.to_euler(glam::EulerRot::YXZ);
+    Quat::from_euler(glam::EulerRot::YXZ, yaw, nod * keep.max(0.0), tilt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +454,16 @@ mod tests {
         // The feet stay put, the knees go forward
         assert!((pose.position(left.end) - feet[0]).length() < 0.01 && (pose.position(right.end) - feet[1]).length() < 0.01);
         assert!(pose.position(left.mid).z > rest.position(left.mid).z + 0.1);
+    }
+
+    #[test]
+    fn a_damped_nod_leaves_the_turn_and_tilt() {
+        let turn = |yaw: f32, nod: f32, tilt: f32| Quat::from_euler(glam::EulerRot::YXZ, yaw.to_radians(), nod.to_radians(), tilt.to_radians());
+        for nod in [-50.0, 30.0] {
+            assert!(nod_damped(turn(40.0, nod, 15.0), 0.4).angle_between(turn(40.0, nod * 0.4, 15.0)) < 1e-3);
+            assert!(nod_damped(turn(40.0, nod, 15.0), 0.0).angle_between(turn(40.0, 0.0, 15.0)) < 1e-3);
+            assert_eq!(nod_damped(turn(40.0, nod, 15.0), 1.0), turn(40.0, nod, 15.0));
+        }
     }
 
     #[test]

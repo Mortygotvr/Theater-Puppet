@@ -472,7 +472,7 @@ pub fn restart(config: &Config) {
         };
         // What any Puppet wants from it (each one's own picks too)
         let uses = super::config::assigns_in_use(&config.assign);
-        let face = uses.iter().any(|a| may(a.expressions) || may(a.head_turn) || may(a.head_position));
+        let face = uses.iter().any(|a| may(a.expressions) || a.eyes == super::Pick::Only(Source::MediaPipe) || may(a.head_turn) || may(a.head_position));
         let pose = uses.iter().any(|a| may(a.arms) || may(a.lower_body));
         let hands = uses.iter().any(|a| may(a.fingers));
         if !(face || pose || hands) {

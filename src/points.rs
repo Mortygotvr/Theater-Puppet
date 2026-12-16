@@ -14,8 +14,10 @@
 //! Asked for through OBS's procedures, beside the parts map's (parts.rs):
 //!
 //! - `theater_puppet_points(in string source, out string json)`:
-//!   `{"source","width","height","points":{"left_palm":[x,y,depth],…}}`
-//!   ("{}" when there's none yet);
+//!   `{"source","width","height","points":{"left_palm":[x,y,depth],…},
+//!   "ups":{"Head":[x,y],…}}` ("{}" when there's none yet). `ups`: the place
+//!   10 cm above each point as the avatar stands at rest, turned with its
+//!   bone: from the point to it is how the bone is turned on the picture;
 //! - `theater_puppet_depth(in string source, out string json)`:
 //!   `{"source","width","height","texture":<gs_texture_t*, as a number>}`
 //!   (texture 0 until it's drawn: the first ask starts it). The texture is
@@ -42,6 +44,8 @@ pub struct Space {
     pub height: u32,
     /// Each point: its name, where on the source (pixels) and how far (metres)
     pub points: Vec<(String, [f32; 3])>,
+    /// The place above each one, turned with its bone (pixels), in the same order
+    pub ups: Vec<[f32; 2]>,
     /// The depth texture (gs_texture_t*), 0 none
     pub depth: usize,
     /// When the depth was last asked for
@@ -55,7 +59,8 @@ impl Space {
 
     fn points_json(&self, source: &str) -> String {
         let points: serde_json::Map<String, serde_json::Value> = self.points.iter().map(|(n, p)| (n.clone(), serde_json::json!([p[0], p[1], p[2]]))).collect();
-        serde_json::json!({ "source": source, "width": self.width, "height": self.height, "points": points }).to_string()
+        let ups: serde_json::Map<String, serde_json::Value> = self.points.iter().zip(&self.ups).map(|((n, _), u)| (n.clone(), serde_json::json!(u))).collect();
+        serde_json::json!({ "source": source, "width": self.width, "height": self.height, "points": points, "ups": ups }).to_string()
     }
 }
 
@@ -86,21 +91,30 @@ fn find(name: &str) -> Option<(String, Shared)> {
     sources.into_iter().find(|(s, _)| name_of(*s) == name).map(|(s, m)| (name_of(s), m))
 }
 
+/// How far above a point its `ups` place is (metres)
+const UP: f32 = 0.1;
+
+/// One point to project: its name, where it is now, and the place above it
+/// (at rest), turned with its bone
+pub type BonePoint = (String, Vec3, Vec3);
+
 /// The points to project: every bone of the avatar where it is now, and the palms
-pub fn bone_points(model: &crate::model::Model, pose: &crate::pose::Pose) -> Vec<(String, Vec3)> {
+pub fn bone_points(model: &crate::model::Model, rest: &crate::pose::Pose, pose: &crate::pose::Pose) -> Vec<BonePoint> {
+    let up = |i: usize| pose.world_rotation(i) * rest.world_rotation(i).inverse() * Vec3::Y * UP;
     let joints: std::collections::HashSet<usize> = model.skins.iter().flat_map(|s| s.joints.iter().copied()).collect();
-    let mut out: Vec<(String, Vec3)> = model
+    let mut out: Vec<BonePoint> = model
         .nodes
         .iter()
         .enumerate()
         .filter(|(i, _)| joints.contains(i) && *i < pose.world.len())
-        .map(|(i, n)| (n.name.strip_prefix("mixamorig:").unwrap_or(&n.name).to_string(), pose.position(i)))
+        .map(|(i, n)| (n.name.strip_prefix("mixamorig:").unwrap_or(&n.name).to_string(), pose.position(i), pose.position(i) + up(i)))
         .collect();
     for (side, name) in [("Left", "left_palm"), ("Right", "right_palm")] {
-        let at = |bone: &str| model.node(bone).or_else(|| model.node(&format!("mixamorig:{bone}"))).filter(|i| *i < pose.world.len()).map(|i| pose.position(i));
-        if let Some(hand) = at(&format!("{side}Hand")) {
-            let palm = at(&format!("{side}HandMiddle1")).map_or(hand, |m| (hand + m) * 0.5);
-            out.push((name.to_string(), palm));
+        let node = |bone: &str| model.node(bone).or_else(|| model.node(&format!("mixamorig:{bone}"))).filter(|i| *i < pose.world.len());
+        if let Some(i) = node(&format!("{side}Hand")) {
+            let hand = pose.position(i);
+            let palm = node(&format!("{side}HandMiddle1")).map_or(hand, |m| (hand + pose.position(m)) * 0.5);
+            out.push((name.to_string(), palm, palm + up(i)));
         }
     }
     out
@@ -163,8 +177,16 @@ mod tests {
         let Ok(path) = std::env::var("THEATER_PUPPET_GLB") else { return };
         let model = crate::model::load(std::path::Path::new(&path)).unwrap();
         let pose = crate::pose::Pose::rest(&model);
-        let pts = bone_points(&model, &pose);
-        let get = |n: &str| pts.iter().find(|(name, _)| name == n).map(|(_, p)| *p);
+        let pts = bone_points(&model, &pose, &pose);
+        let get = |n: &str| pts.iter().find(|(name, ..)| name == n).map(|(_, p, _)| *p);
+        // At rest every bone's up is up; a bone tilted 90 degrees, its up is too
+        assert!(pts.iter().all(|(_, p, u)| (*u - *p - Vec3::Y * UP).length() < 1e-4));
+        let mut tilted = pose.clone();
+        let head = model.node("Head").or_else(|| model.node("mixamorig:Head")).unwrap();
+        tilted.rotate_in_world(&model, head, glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2));
+        tilted.update_world(&model);
+        let (_, p, u) = bone_points(&model, &pose, &tilted).into_iter().find(|(n, ..)| n == "Head").unwrap();
+        assert!((u - p - Vec3::NEG_X * UP).length() < 1e-3, "{}", u - p);
         let (Some(hand), Some(palm)) = (get("LeftHand"), get("left_palm")) else { panic!("no LeftHand / left_palm in {:?}", pts.iter().map(|p| &p.0).collect::<Vec<_>>()) };
         assert!(get("Head").is_some() && get("right_palm").is_some());
         let d = (palm - hand).length();

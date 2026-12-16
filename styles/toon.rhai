@@ -36,11 +36,19 @@ float4 style(Surface s, float4 c)
 	float3 h = normalize(s.light + s.view);
 	float ndh = saturate(dot(s.normal, h));
 	float r = clamp(s.roughness, 0.04, 1.0);
-	float a2 = r * r * r * r;
+	float blend = saturate(gloss_hard * 4.0);
+	// (Drawn hard, varnish's is a spot to see, not a pinpoint)
+	float wide = max(r, 0.4 * blend);
+	float a2 = wide * wide * wide * wide;
 	float dd = ndh * ndh * (a2 - 1.0) + 1.0;
 	float spec = a2 / (3.14159265 * dd * dd) * saturate(dot(s.normal, s.light)) * 0.25;
-	// Hard: a clean-edged highlight, as anime draws it
-	spec = lerp(spec, smoothstep(0.35, 0.45, saturate(spec)) * 1.2, gloss_hard);
+	// Hard: the same highlight cut where it's at a third of its own middle, in
+	// one flat tone, as anime draws it. Its edge narrows as gloss_hard goes
+	// up, to a pixel's width
+	float peak = 0.25 / (3.14159265 * a2);
+	float share = spec / peak;
+	float cut = max(lerp(0.33, 0.01, gloss_hard), fwidth(share));
+	spec = lerp(spec, smoothstep(0.34 - cut, 0.34 + cut, share) * min(peak, 4.0), blend);
 	float3 f0 = lerp(float3(0.04, 0.04, 0.04), c.rgb, s.metallic);
 	float smooth = saturate((1.0 - r) / 0.6);
 	// The sun's highlight (a Blender sun's strength), and the surroundings
@@ -50,8 +58,25 @@ float4 style(Surface s, float4 c)
 	float3 rv = reflect(-s.view, s.normal);
 	float3 sky = studio(rv, s.light, s.light_color, r);
 	float ndv = saturate(dot(s.normal, s.view));
-	float3 fresnel = f0 + (max(float3(1.0 - r, 1.0 - r, 1.0 - r), f0) - f0) * pow(1.0 - ndv, 5.0);
-	col = col + (f0 * spec * 3.0 * s.light_color + fresnel * sky) * gloss * smooth;
+	float graze = pow(1.0 - ndv, 5.0);
+	// Hard: no haze around the highlight, the light from above and the edges'
+	// sheen as flat shapes
+	float above = max(lerp(0.4, 0.01, gloss_hard), fwidth(rv.y));
+	float flat_sky = 0.25 + smoothstep(0.88 - above, 0.88 + above, rv.y) * 2.0 / (1.0 + r * 6.0);
+	sky = lerp(sky, float3(flat_sky, flat_sky, flat_sky), blend);
+	float rim_cut = max(lerp(0.3, 0.01, gloss_hard), fwidth(graze));
+	graze = lerp(graze, smoothstep(0.3 - rim_cut, 0.3 + rim_cut, graze) * 0.5, blend);
+	float3 fresnel = f0 + (max(float3(1.0 - r, 1.0 - r, 1.0 - r), f0) - f0) * graze;
+	float3 shine = (f0 * spec * 3.0 * s.light_color + fresnel * sky) * gloss * smooth;
+	// Brighter than the screen shows: towards white, every channel together
+	// (each stopping at its own place drew a yellow ring around gold's)
+	float before = max(max(col.r, max(col.g, col.b)), 1.0);
+	col = col + shine;
+	float top = max(col.r, max(col.g, col.b));
+	if (top > before) {
+		float over = 1.0 - before / top;
+		col = lerp(col * (before / top), float3(before, before, before), over);
+	}
 	return float4(col, c.a);
 }
 `;

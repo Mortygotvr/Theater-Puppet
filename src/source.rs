@@ -148,7 +148,51 @@ struct ReflectionSettings {
     strength: f32,
     flat: bool,
     turn: f32,
-    light: bool,
+    /// Its place in REFLECTION_USES
+    mode: usize,
+    drawn: [f32; 5],
+}
+
+/// What the reflection can show as (puppet.effect's env_mode), and which of
+/// REFLECTION_DRAWN each uses
+const REFLECTION_USES: [(&CStr, &CStr, [bool; 5]); 7] = [
+    (c"mirror", c"Mirror (reflected on it: none on fully rough materials)", [false; 5]),
+    (c"light", c"Light (the picture lights the avatar, as Blender's world: no gloss)", [false; 5]),
+    (c"cel", c"Cartoon light (the same, in flat steps)", [true, true, false, true, false]),
+    (c"flat", c"Flat colour (the whole avatar in the sky's overall colour)", [false, false, false, true, false]),
+    (c"cartoon", c"Cartoon mirror (the sky's bright shapes, flat with clean edges)", [true; 5]),
+    (c"rim", c"Cartoon edges (a band around it in the sky's colours)", [false, true, true, true, true]),
+    (c"streaks", c"Cartoon shine (two slanted streaks)", [false, true, true, true, true]),
+];
+
+/// The cartoon ones' sliders: key, label, lowest, highest, step, at first
+const REFLECTION_DRAWN: [(&CStr, &CStr, f64, f64, f64, f64); 5] = [
+    (c"reflection_steps", c"Tones (fewer: flatter)", 1.0, 8.0, 1.0, 3.0),
+    (c"reflection_soft", c"Edges (0 hard .. 1 soft)", 0.0, 1.0, 0.01, 0.05),
+    (c"reflection_size", c"Size (how much it covers)", 0.0, 1.0, 0.01, 0.4),
+    (c"reflection_color", c"Colourful (0 grey, 1 as the sky, more: stronger)", 0.0, 3.0, 0.01, 1.3),
+    (c"reflection_gloss", c"Only on shiny materials (0: on all of them)", 0.0, 1.0, 0.01, 0.0),
+];
+
+/// The REFLECTION_USES a source's settings ask for (light at first)
+fn reflection_use(settings: Ptr) -> usize {
+    let now = get_string(settings, S_REFLECTION_USE);
+    REFLECTION_USES.iter().position(|(k, ..)| k.to_bytes() == now.as_bytes()).unwrap_or(1)
+}
+
+/// "Shows as" changed: only the sliders it uses show
+unsafe extern "C" fn reflection_changed(props: Ptr, _prop: Ptr, settings: Ptr) -> bool {
+    let api = obs::api();
+    let uses = REFLECTION_USES[reflection_use(settings)].2;
+    for ((key, ..), shown) in REFLECTION_DRAWN.iter().zip(uses) {
+        unsafe {
+            let p = (api.obs_properties_get)(props, key.as_ptr());
+            if !p.is_null() {
+                (api.obs_property_set_visible)(p, shown);
+            }
+        }
+    }
+    true
 }
 
 /// Every source's and scene's name, for the reflection's list
@@ -317,7 +361,7 @@ struct Puppet {
     parts: crate::parts::Shared,
     /// Its points and depth for Scene's 2D effects (points.rs), and its bones now
     space: crate::points::Shared,
-    bones: Mutex<Vec<(String, glam::Vec3)>>,
+    bones: Mutex<Vec<crate::points::BonePoint>>,
     /// What Control Panel and Scene ask of it, and what it tells them (remote.rs)
     remote: crate::remote::Shared,
     /// GLB prefabs on screen (prefab.rs): stepped by video_tick, drawn by video_render
@@ -424,6 +468,9 @@ unsafe extern "C" fn get_defaults(settings: Ptr) {
         (api.obs_data_set_default_int)(settings, S_WIDTH.as_ptr(), 1080);
         (api.obs_data_set_default_int)(settings, S_HEIGHT.as_ptr(), 1080);
         (api.obs_data_set_default_double)(settings, S_ZOOM.as_ptr(), 1.0);
+        for (key, .., first) in REFLECTION_DRAWN {
+            (api.obs_data_set_default_double)(settings, key.as_ptr(), first);
+        }
         // The light's own settings start as the light Puppet always had
         (api.obs_data_set_default_double)(settings, S_LIGHT_TURN.as_ptr(), -22.0);
         (api.obs_data_set_default_double)(settings, S_LIGHT_HEIGHT.as_ptr(), 29.0);
@@ -774,9 +821,17 @@ unsafe extern "C" fn get_properties(data: Ptr) -> Ptr {
                 (api.obs_property_list_add_string)(list, n.as_ptr(), n.as_ptr());
             }
             let using = (api.obs_properties_add_list)(group, S_REFLECTION_USE.as_ptr(), c"Shows as".as_ptr(), obs::OBS_COMBO_TYPE_LIST, obs::OBS_COMBO_FORMAT_STRING);
-            (api.obs_property_list_add_string)(using, c"Light (the picture lights the avatar, as Blender's world: no gloss)".as_ptr(), c"light".as_ptr());
-            (api.obs_property_list_add_string)(using, c"Mirror (reflected on it)".as_ptr(), c"mirror".as_ptr());
+            // (Light first: what an unset one is)
+            for i in [1, 0, 2, 3, 4, 5, 6] {
+                (api.obs_property_list_add_string)(using, REFLECTION_USES[i].1.as_ptr(), REFLECTION_USES[i].0.as_ptr());
+            }
+            (api.obs_property_set_modified_callback)(using, reflection_changed);
             (api.obs_properties_add_float_slider)(group, S_REFLECTION_STRENGTH.as_ptr(), c"Strength".as_ptr(), 0.0, 3.0, 0.01);
+            let now = puppet.reflection.lock().unwrap().mode;
+            for ((key, label, min, max, step, _), shown) in REFLECTION_DRAWN.iter().zip(REFLECTION_USES[now].2) {
+                let p = (api.obs_properties_add_float_slider)(group, key.as_ptr(), label.as_ptr(), *min, *max, *step);
+                (api.obs_property_set_visible)(p, shown);
+            }
             let mapping = (api.obs_properties_add_list)(group, S_REFLECTION_MAPPING.as_ptr(), c"The picture is".as_ptr(), obs::OBS_COMBO_TYPE_LIST, obs::OBS_COMBO_FORMAT_STRING);
             (api.obs_property_list_add_string)(mapping, c"360 (equirectangular)".as_ptr(), c"360".as_ptr());
             (api.obs_property_list_add_string)(mapping, c"Flat (a mirror ball facing the camera)".as_ptr(), c"flat".as_ptr());
@@ -1211,7 +1266,8 @@ unsafe extern "C" fn update(data: Ptr, settings: Ptr) {
         strength: unsafe { (api.obs_data_get_double)(settings, S_REFLECTION_STRENGTH.as_ptr()) } as f32,
         flat: get_string(settings, S_REFLECTION_MAPPING) == "flat",
         turn: unsafe { (api.obs_data_get_double)(settings, S_REFLECTION_TURN.as_ptr()) } as f32,
-        light: get_string(settings, S_REFLECTION_USE) != "mirror",
+        mode: reflection_use(settings),
+        drawn: REFLECTION_DRAWN.map(|(key, ..)| unsafe { (api.obs_data_get_double)(settings, key.as_ptr()) } as f32),
     };
     *puppet.colors.lock().unwrap() = (0..COLOR_SLOTS)
         .filter(|&s| unsafe { (api.obs_data_get_bool)(settings, color_on_key(s).as_ptr()) })
@@ -1560,6 +1616,7 @@ pub(crate) const AVATAR_SETTINGS: &[(&str, char)] = &[
     ("tracked", 'b'),
     // Its own tracking assignment, part by part ("" the same as every Puppet's)
     ("assign.Expressions", 's'),
+    ("assign.Eyes", 's'),
     ("assign.HeadTurn", 's'),
     ("assign.HeadPosition", 's'),
     ("assign.Arms", 's'),
@@ -1796,6 +1853,9 @@ fn stack(running: &[Option<Running>; SLOTS]) -> (String, String, Frame) {
         let prefix = styles::slot_prefix(*i);
         frame.uniforms.extend(r.frame.uniforms.iter().map(|(k, v)| (format!("{prefix}{k}"), v.clone())));
         // The last slot with an outline draws it
+        if r.frame.pixels > 0.0 {
+            frame.pixels = r.frame.pixels;
+        }
         if r.frame.outline_width > 0.0 {
             frame.outline_width = r.frame.outline_width;
             frame.outline_color = r.frame.outline_color;
@@ -1960,21 +2020,24 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
                 }
                 let texture = g.render_source(source);
                 unsafe { (api_of().obs_source_release)(source) };
-                texture.map(|texture| crate::render::Reflection { texture, strength: r.strength, flat: r.flat, turn: r.turn.to_radians(), light: r.light })
+                texture.map(|texture| crate::render::Reflection { texture, strength: r.strength, flat: r.flat, turn: r.turn.to_radians(), mode: r.mode as f32, drawn: r.drawn })
             })
             .flatten();
         g.draw(width, height, view, s, &frame, &filters, reflection);
         // Its points and depth, for Scene's 2D effects (points.rs)
         {
             let bones = puppet.bones.lock().unwrap().clone();
-            let at: Vec<glam::Vec3> = bones.iter().map(|(_, p)| *p).collect();
+            let at: Vec<glam::Vec3> = bones.iter().map(|(_, p, _)| *p).collect();
             let projected = g.project(width, height, view, &at);
+            let above: Vec<glam::Vec3> = bones.iter().map(|(.., u)| *u).collect();
+            let ups = g.project(width, height, view, &above).into_iter().map(|[x, y, _]| [x, y]).collect();
             let wanted = puppet.space.lock().unwrap().depth_wanted();
             let depth = if wanted { g.depth(width, height, view, s, &frame).map_or(0, |t| t as usize) } else { 0 };
             let mut space = puppet.space.lock().unwrap();
             space.width = width;
             space.height = height;
-            space.points = bones.into_iter().map(|(n, _)| n).zip(projected).collect();
+            space.points = bones.into_iter().map(|(n, ..)| n).zip(projected).collect();
+            space.ups = ups;
             space.depth = depth;
         }
         // The body parts map, for Theater Scene

@@ -107,6 +107,10 @@ impl Default for Face {
     }
 }
 
+/// The eyes' part of a face's shapes: `ARKIT`'s first 14 (the left eye's
+/// seven, then the right's)
+pub const EYE_SHAPES: usize = 14;
+
 /// Where something is and how it's turned, in the avatar's space
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Target {
@@ -152,6 +156,8 @@ struct Seen<T> {
 #[derive(Default)]
 struct State {
     face: Vec<Seen<Face>>,
+    /// The eyes alone, from an input that has no face (a headset)
+    eyes: Vec<Seen<[f32; EYE_SHAPES]>>,
     body: Vec<Seen<Body>>,
     hands: Vec<Seen<Hands>>,
     /// Each input's last sign of life, and what it says about itself
@@ -178,6 +184,11 @@ fn put<T>(list: &mut Vec<Seen<T>>, source: Source, value: T) {
 
 pub fn set_face(source: Source, face: Face) {
     with(|s| put(&mut s.face, source, face));
+}
+
+/// The eyes alone (a headset's eye tracking): their shapes, `ARKIT`'s first 14
+pub fn set_eyes(source: Source, eyes: [f32; EYE_SHAPES]) {
+    with(|s| put(&mut s.eyes, source, eyes));
 }
 
 pub fn set_body(source: Source, body: Body) {
@@ -212,6 +223,9 @@ pub fn statuses() -> Vec<(Source, Duration, String)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Part {
     Expressions,
+    /// Gaze, blinks, wide eyes. Auto: a headset's eye tracking while it
+    /// sends, else they come with Expressions
+    Eyes,
     HeadTurn,
     HeadPosition,
     Arms,
@@ -220,11 +234,12 @@ pub enum Part {
 }
 
 impl Part {
-    pub const ALL: [Part; 6] = [Part::Expressions, Part::HeadTurn, Part::HeadPosition, Part::Arms, Part::Fingers, Part::LowerBody];
+    pub const ALL: [Part; 7] = [Part::Expressions, Part::Eyes, Part::HeadTurn, Part::HeadPosition, Part::Arms, Part::Fingers, Part::LowerBody];
 
     pub fn name(self) -> &'static str {
         match self {
             Part::Expressions => "Expressions",
+            Part::Eyes => "Eyes",
             Part::HeadTurn => "Head turn",
             Part::HeadPosition => "Head position",
             Part::Arms => "Arms",
@@ -237,6 +252,7 @@ impl Part {
     pub fn inputs(self) -> &'static [Source] {
         match self {
             Part::Expressions => &[Source::IFacialMocap, Source::MediaPipe],
+            Part::Eyes => &[Source::Telemetry, Source::IFacialMocap, Source::MediaPipe],
             Part::HeadTurn => &[Source::IFacialMocap, Source::MediaPipe, Source::SteamVr, Source::Telemetry],
             Part::HeadPosition => &[Source::SteamVr, Source::Telemetry, Source::IFacialMocap, Source::MediaPipe],
             Part::Arms => &[Source::SteamVr, Source::Telemetry, Source::Leap, Source::MediaPipe, Source::Controller, Source::Desk],
@@ -304,6 +320,9 @@ impl<'de> serde::Deserialize<'de> for Pick {
 pub struct Snapshot {
     pub shapes: Option<[f32; 52]>,
     pub eyes: Option<[Quat; 2]>,
+    /// The eyes' shapes when they come from another input than the face's:
+    /// they go over `shapes`' own
+    pub eye_shapes: Option<[f32; EYE_SHAPES]>,
     pub head_turn: Option<Quat>,
     pub head_position: Option<Vec3>,
     pub left_hand: Option<Target>,
@@ -352,6 +371,23 @@ pub fn snapshot(assign: &config::Assign) -> Snapshot {
             out.shapes = Some(f.shapes);
             out.eyes = f.eyes;
             note(&mut out.from, Part::Expressions, src);
+        }
+        // The eyes: a headset's, or the face of the input picked for them
+        let headset = pick(&s.eyes, Part::Eyes, assign.eyes, |e| Some(*e));
+        let face = || match assign.eyes {
+            Pick::Only(_) => pick(&s.face, Part::Eyes, assign.eyes, |f| Some(std::array::from_fn(|i| f.shapes[i]))),
+            _ => None,
+        };
+        if let Some((_, src, e)) = headset.or_else(face) {
+            out.eye_shapes = Some(e);
+            out.eyes = None;
+            note(&mut out.from, Part::Eyes, src);
+        } else if assign.eyes == Pick::Off {
+            // (The face's own left out)
+            if let Some(shapes) = &mut out.shapes {
+                shapes[..EYE_SHAPES].fill(0.0);
+            }
+            out.eyes = None;
         }
         // The head's turn: a face app's, or a headset's, whichever is newer
         let from_face = pick(&s.face, Part::HeadTurn, assign.head_turn, |f| Some(f.head));
@@ -467,6 +503,34 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_headsets_eyes_go_with_anothers_face() {
+        clear();
+        let mut face = Face::default();
+        face.shapes[0] = 0.2;
+        face.shapes[17] = 0.5;
+        let mut assign = config::Assign::default();
+        // No eye tracking: the eyes come with the face
+        set_face(Source::IFacialMocap, face);
+        let s = snapshot(&assign);
+        assert_eq!((s.eye_shapes, s.shapes.unwrap()[0]), (None, 0.2));
+        // With it: the headset's eyes, the phone's mouth
+        let mut eyes = [0.0; EYE_SHAPES];
+        eyes[0] = 1.0;
+        set_eyes(Source::Telemetry, eyes);
+        let s = snapshot(&assign);
+        assert_eq!((s.eye_shapes, s.shapes.unwrap()[17]), (Some(eyes), 0.5));
+        assert!(s.from.contains(&(Part::Eyes, Source::Telemetry)) && s.from.contains(&(Part::Expressions, Source::IFacialMocap)));
+        // The phone picked for the eyes: its own, not the headset's
+        assign.eyes = Pick::Only(Source::IFacialMocap);
+        assert_eq!(snapshot(&assign).eye_shapes.unwrap()[0], 0.2);
+        // Off: neither
+        assign.eyes = Pick::Off;
+        let s = snapshot(&assign);
+        assert_eq!((s.eye_shapes, s.shapes.unwrap()[0], s.shapes.unwrap()[17]), (None, 0.0, 0.5));
+        clear();
+    }
 
     #[test]
     fn arkit_names_are_found() {

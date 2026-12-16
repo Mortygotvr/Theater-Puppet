@@ -83,6 +83,9 @@ what went wrong) and it comes off the list.
       default now) lights the avatar with the picture's colours, with no
       gloss or mirror look. Mirror is the old reflection. Strength now goes
       up to 3 (Light is softer than Mirror).
+- [ ] "Shows as" has five cartoon looks: Cartoon light, Flat colour,
+      Cartoon mirror, Cartoon edges, Cartoon shine; each shows its own
+      sliders only, and they show on matte materials too.
 
 ## Camera
 - [ ] Zoom goes up to 50 and keeps zooming in close (it used to stop
@@ -111,6 +114,13 @@ what went wrong) and it comes off the list.
 - [ ] Toon has gloss now too: Toon settings → "Gloss" (the materials' own
       shine; 0 none) and "Gloss edge" (soft as Blender .. hard as anime).
       Your plaque and varnished wood shine; VRoid avatars don't (rough).
+- [ ] Grease Pencil has the same "Gloss" and "Gloss edge" (hard at first),
+      under its paper grain.
+- [ ] Grease Pencil draws normal maps: the jar's MORTY plate, grapes and
+      gears in ink ("Relief", 0 none). After restarting OBS, carved things
+      look carved in every style, not raised.
+- [ ] Puppet Configuration → General: "Head up and down" damps the
+      nod (0 stays level); turning and tilting are unchanged.
 - [ ] Puppet properties → Light: "Its own light", around / height, colour,
       strength (Standard and Toon follow its colour).
 - [ ] Zoom goes down to 0.05; a big prop beside a small avatar fits in view.
@@ -630,3 +640,5 @@ what went wrong) and it comes off the list.
       the middle of the screen), sized to it, and stays sharp. Swirl size is
       now relative to the avatar (Doom saved with 0.1: try ~0.85).
 - [ ] Doom's swirl on a normal (small) avatar looks as before.
+- [ ] The Morty hands' shadow is a darker tone of the hand, as the head's, not
+      ink black (Grease Pencil and Toon). Recoloured black hair too.

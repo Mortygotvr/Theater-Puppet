@@ -89,6 +89,19 @@ fn arkit_keys(model: &Model) -> [Option<usize>; 52] {
     std::array::from_fn(|i| model.morph(ARKIT[i]).or_else(|| VROID.iter().find(|(a, _)| *a == ARKIT[i]).and_then(|(_, v)| model.morph(v))))
 }
 
+/// The mouth shapes that can't pile up, and how much of each is kept. Shape
+/// keys add: a pucker and a frown each pull the mouth's corners (and the teeth
+/// with them) down and in, and both together push the teeth out under the lip.
+/// So pucker and funnel share one whole shape at most, and a frown gives way
+/// to them (a puckered mouth can't frown as well)
+fn mouth_limits(shapes: &[f32; 52]) -> [(usize, f32); 4] {
+    let at = |name: &str| tracking::arkit_index(name).expect("an ARKit shape");
+    let [pucker, funnel] = ["mouthPucker", "mouthFunnel"].map(at);
+    let round = shapes[pucker].max(0.0) + shapes[funnel].max(0.0);
+    let (share, frown) = (1.0 / round.max(1.0), 1.0 - round.min(1.0));
+    [(pucker, share), (funnel, share), (at("mouthFrownLeft"), frown), (at("mouthFrownRight"), frown)]
+}
+
 /// The face the avatar shows this frame, whatever keys it has: ARKit's 52
 /// (tracked, blinking, the microphone's ARKit vowels) and the keys the
 /// microphone names (its VRM vowels). An extra GLB's keys the avatar doesn't
@@ -148,6 +161,22 @@ impl<T: Copy> Follow<T> {
     }
 }
 
+const BROWS: [&str; 5] = ["browDownLeft", "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight"];
+
+/// The brows that go with these eyes: up with wide eyes (a little when looking
+/// up), down with a squint; one eye narrower: its brow down, the other's up
+fn brows_of(eyes: &[f32; tracking::EYE_SHAPES]) -> [f32; 5] {
+    // Each eye's: blink, look down, in, out, up, squint, wide
+    let eye = |e: usize, k: usize| eyes[e * (tracking::EYE_SHAPES / 2) + k];
+    let lift = [0, 1].map(|e| {
+        let narrower = eye(e, 0) - eye(1 - e, 0);
+        let one_eyed = if narrower > 0.0 { -0.5 * narrower } else { -0.3 * narrower };
+        eye(e, 6) + 0.3 * eye(e, 4) - 0.7 * eye(e, 5) + one_eyed
+    });
+    let (down, up) = (lift.map(|l| (-l).clamp(0.0, 1.0)), lift.map(|l| l.clamp(0.0, 1.0)));
+    [down[0], down[1], (up[0] + up[1]) / 2.0, up[0], up[1]]
+}
+
 fn mix_target(a: Target, b: Target, t: f32) -> Target {
     Target { position: a.position.lerp(b.position, t), rotation: a.rotation.slerp(b.rotation, t) }
 }
@@ -167,6 +196,7 @@ pub(crate) fn mix_hand(a: Hand, b: Hand, t: f32) -> Hand {
 #[derive(Default)]
 struct Followed {
     shapes: Follow<[f32; 52]>,
+    eye_shapes: Follow<[f32; tracking::EYE_SHAPES]>,
     head_turn: Follow<Quat>,
     head_position: Follow<Vec3>,
     hands: [Follow<Target>; 2],
@@ -195,6 +225,9 @@ pub struct Rig {
     /// How much of the hands', hips' and feet's tracked movement shows (a VR input's feel)
     shares: [f32; 3],
     followed: Followed,
+    /// The brows from the headset's eyes (`BROWS`' order), and how much they're in use (0..1)
+    brows: [f32; 5],
+    brows_on: f32,
     /// The avatar's own animations (animation.rs)
     pub player: crate::animation::Player,
     /// The GLBs drawn with it, copying its pose
@@ -260,6 +293,8 @@ fn mirrored(s: &Snapshot) -> Snapshot {
         m
     });
     out.eyes = s.eyes.map(|[l, r]| [flip(r), flip(l)]);
+    // (The left eye's shapes, then the right's, in the same order)
+    out.eye_shapes = s.eye_shapes.map(|e| std::array::from_fn(|i| e[(i + tracking::EYE_SHAPES / 2) % tracking::EYE_SHAPES]));
     out.head_turn = s.head_turn.map(flip);
     out.head_position = s.head_position.map(across);
     out.left_hand = s.right_hand.map(target);
@@ -303,6 +338,8 @@ impl Rig {
             morph,
             arkit,
             followed: Followed::default(),
+            brows: [0.0; 5],
+            brows_on: 0.0,
             player: Default::default(),
             followers: Vec::new(),
             follow: Vec::new(),
@@ -343,8 +380,8 @@ impl Rig {
 
     /// One frame: `dt` seconds later, with what's tracked now
     /// Its bones and palms where they are now (points.rs: 2D effects' origins and targets)
-    pub fn points(&self) -> Vec<(String, Vec3)> {
-        crate::points::bone_points(&self.model, &self.pose)
+    pub fn points(&self) -> Vec<crate::points::BonePoint> {
+        crate::points::bone_points(&self.model, &self.rest, &self.pose)
     }
 
     /// Its colliders where they are now (ends, how thick at each): the
@@ -515,8 +552,12 @@ impl Rig {
         }
 
         // What's tracked, over the idle pose
-        let targets = self.targets(turn, &bones);
-        self.skeleton.apply(&model, &mut self.pose, &targets, config.head_strength, config.spine_lean, config.torso_follow);
+        let mut targets = self.targets(turn, &bones);
+        targets.head_turn = targets.head_turn.map(|q| {
+            let made = Quat::IDENTITY.slerp(q, config.head_strength.clamp(0.0, 1.5));
+            crate::ik::nod_damped(made, config.head_nod)
+        });
+        self.skeleton.apply(&model, &mut self.pose, &targets, 1.0, config.spine_lean, config.torso_follow);
         self.shapes(&targets, idle);
 
         let pose = &mut self.pose;
@@ -593,6 +634,20 @@ impl Rig {
         let (turn_share, move_share) = (share(Part::HeadTurn, |f| f.head_turn), share(Part::HeadPosition, |f| f.head_move));
         let f = &mut self.followed;
         f.shapes.step(s.shapes, ease, dt, |a, b, t| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t));
+        // (The headset's eyes come smoothed: more would only blunt the blinks)
+        let headset = s.from.contains(&(Part::Eyes, tracking::Source::Telemetry));
+        let eyes_ease = if headset { 1.0 } else { ease };
+        // The headset covers the brows: they go by the eyes (slower than them, so a blink doesn't shake them)
+        let strength = config.telemetry_brows.clamp(0.0, 1.5);
+        let on = if headset && strength > 0.0 { dt / FADE } else { -dt / FADE };
+        self.brows_on = (self.brows_on + on).clamp(0.0, 1.0);
+        if let Some(eyes) = s.eye_shapes.as_ref().filter(|_| headset) {
+            let slow = 1.0 - (-dt / 0.1).exp();
+            for (b, new) in self.brows.iter_mut().zip(brows_of(eyes)) {
+                *b += ((new * strength).min(1.0) - *b) * slow;
+            }
+        }
+        f.eye_shapes.step(s.eye_shapes, eyes_ease, dt, |a, b, t| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t));
         f.head_turn.step(s.head_turn.map(|q| Quat::IDENTITY.slerp(q, turn_share)), ease_of(Part::HeadTurn), dt, |a, b, t| a.slerp(b, t));
         f.head_position.step(s.head_position.map(|p| rest_head + (p - user_head) * scale * move_share), ease_of(Part::HeadPosition), dt, |a, b, t| a.lerp(b, t));
         let arms = ease_of(Part::Arms);
@@ -629,6 +684,11 @@ impl Rig {
         };
         let mut out = Snapshot::default();
         out.shapes = f.shapes.get().map(|(s, w)| s.map(|v| v * w));
+        // Another input's eyes, faded in over the face's own
+        out.eye_shapes = f.eye_shapes.get().map(|(e, w)| std::array::from_fn(|i| {
+            let own = out.shapes.map_or(0.0, |s| s[i]);
+            own + (e[i] - own) * w
+        }));
         out.head_turn = f.head_turn.get().map(|(q, w)| Quat::IDENTITY.slerp(q, w));
         out.head_position = f.head_position.get().map(|(p, w)| rest_head + turn * ((p - rest_head) * w));
         let [hands, hips, feet] = self.shares;
@@ -695,6 +755,30 @@ impl Rig {
             }
             None => {}
         }
+        // The eyes from another input (a headset's eye tracking): theirs, not
+        // the face's or the idle blink's
+        if let Some(eyes) = targets.eye_shapes {
+            for m in self.arkit[..tracking::EYE_SHAPES].iter().flatten() {
+                self.morph[*m] = 0.0;
+            }
+            for (i, v) in eyes.into_iter().enumerate() {
+                self.face.arkit[i] = v;
+                if let Some(m) = self.arkit[i] {
+                    self.morph[m] = self.morph[m].max(v);
+                }
+            }
+            self.next_blink = self.time + 2.0;
+        }
+        if self.brows_on > 0.0 {
+            for (name, v) in BROWS.iter().zip(self.brows) {
+                let Some(i) = tracking::arkit_index(name) else { continue };
+                let own = self.face.arkit[i];
+                self.face.arkit[i] = own + (v - own) * self.brows_on;
+                if let Some(m) = self.arkit[i] {
+                    self.morph[m] = self.face.arkit[i];
+                }
+            }
+        }
         // The microphone's mouth (the Lipsync filter), as its mode says
         if let Some(mouth) = crate::lipsync::mouth() {
             use crate::lipsync::Mode;
@@ -712,6 +796,16 @@ impl Rig {
                     }
                 }
                 self.mic_mouth(&mouth);
+            }
+        }
+        // Mouth shapes that don't go together (each key once: a VRoid face has
+        // both frowns on one)
+        let mut done = Vec::new();
+        for (i, keep) in mouth_limits(&self.face.arkit) {
+            self.face.arkit[i] *= keep;
+            if let Some(m) = self.arkit[i].filter(|m| !done.contains(m)) {
+                self.morph[m] *= keep;
+                done.push(m);
             }
         }
         // The avatar's own animations' shape keys
@@ -958,6 +1052,27 @@ mod tests {
 
     fn still() -> Motion {
         Motion { idle: 0.0, springs: false, ..Motion::default() }
+    }
+
+    #[test]
+    fn a_frown_gives_way_to_a_pucker() {
+        let limited = |pucker: f32, funnel: f32, frown: f32| {
+            let mut s = [0.0; 52];
+            let names = ["mouthPucker", "mouthFunnel", "mouthFrownLeft", "mouthFrownRight"];
+            for (name, w) in names.iter().zip([pucker, funnel, frown, frown]) {
+                s[tracking::arkit_index(name).unwrap()] = w;
+            }
+            for (i, keep) in mouth_limits(&s) {
+                s[i] *= keep;
+            }
+            names.map(|n| s[tracking::arkit_index(n).unwrap()])
+        };
+        // Alone, each is as it was tracked
+        assert_eq!(limited(0.0, 0.0, 1.0), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(limited(1.0, 0.0, 0.0), [1.0, 0.0, 0.0, 0.0]);
+        // Together: the frown gives way; never more than one whole shape
+        assert_eq!(limited(0.5, 0.0, 0.5), [0.5, 0.0, 0.25, 0.25]);
+        assert_eq!(limited(1.0, 1.0, 1.0), [0.5, 0.5, 0.0, 0.0]);
     }
 
     /// THEATER_PUPPET_GLB=<a Rig export> cargo test -- --nocapture
