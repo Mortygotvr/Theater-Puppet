@@ -3,6 +3,19 @@
 What's built but not yet tried live, newest first. Tick it (or tell Claude
 what went wrong) and it comes off the list.
 
+## Tracking Profiles dock
+- [ ] Theater menu → Puppet's part → 🎭 Tracking Profiles: the dock opens,
+      and keeps its place after OBS restarts.
+- [ ] Save the tracking as "Desk", change inputs and "What tracks what" in
+      ⚙ Puppet Configuration, save as "VR": one click goes from one to the
+      other, the ✔ follows, the avatar too.
+- [ ] A setting changed: "(changed)"; Save changes keeps it, Undo changes
+      puts it back. Another profile clicked then: it asks first.
+- [ ] iFacialMocap on in both profiles: the face doesn't drop out when
+      changing.
+- [ ] The phone's address changed: the same in every profile.
+- [ ] Rename, delete (asks first), a name already taken (says so).
+
 ## iFacialMocap: the port alone
 - [ ] VMagicMirror open, then OBS: iFacialMocap's tab says port 49983 is in
       use by another program (not "listening" and nothing). Close
@@ -642,3 +655,10 @@ what went wrong) and it comes off the list.
 - [ ] Doom's swirl on a normal (small) avatar looks as before.
 - [ ] The Morty hands' shadow is a darker tone of the hand, as the head's, not
       ink black (Grease Pencil and Toon). Recoloured black hair too.
+
+## A clip played once outweighs the tracking
+- [ ] Tracked (head, hands, face), a redeem plays "Knocked Out": the whole
+      avatar follows the clip, whatever you do; it goes back to you smoothly.
+- [ ] A clip that only moves an arm: the head and the other arm stay yours.
+- [ ] Arms on the Controller: it's put away during a clip that moves both
+      arms, and comes back after.

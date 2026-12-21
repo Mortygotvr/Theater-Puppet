@@ -21,6 +21,12 @@
 //! - `assign` {part, pick}: which input drives a part (`Arms`, `HeadTurn`…;
 //!   `auto`, `off`, or an input: `IFacialMocap`, `Desk`…).
 //!
+//! - `profiles`: the tracking profiles alone (profiles.rs), `{"profiles":
+//!   {names, active, changed, unsaved_puppets}, "error"}`; `profile_use`,
+//!   `profile_save`, `profile_new`, `profile_delete` {name} and
+//!   `profile_rename` {name, to} answer the same, `error` saying why not
+//!   ("": done).
+//!
 //! It answers `{"leap", "leap_height", "leap_forward", "leap_status",
 //! "leap_hands", "mediapipe", "mediapipe_status", "done", "config",
 //! "statuses", "parts"}`, and with `lists: true` also `cameras` and
@@ -56,6 +62,12 @@ unsafe extern "C" fn tracking_proc(_data: Ptr, cd: *mut Calldata) {
 /// What the dock asked (`args`), done; the state after it, as JSON
 pub fn answer(args: &str) -> String {
     let args: Value = serde_json::from_str(args).unwrap_or(json!({}));
+    // The Tracking Profiles dock's
+    if let Some(action) = args.get("action").and_then(|a| a.as_str()).filter(|a| a.starts_with("profile")) {
+        let text = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let error = if action == "profiles" { String::new() } else { super::profiles::act(action, text("name"), text("to")).err().unwrap_or_default() };
+        return json!({ "profiles": super::profiles::state(), "error": error }).to_string();
+    }
     let number = |k: &str| args.get(k).and_then(|v| v.as_f64()).map(|v| v as f32);
     let done = match args.get("action").and_then(|a| a.as_str()).unwrap_or("get") {
         "set" => {
@@ -223,7 +235,7 @@ pub fn answer(args: &str) -> String {
 }
 
 /// `values` into `into`: an object in both is merged (what `values` leaves out stays)
-fn merge(into: &mut Value, values: &serde_json::Map<String, Value>) {
+pub(super) fn merge(into: &mut Value, values: &serde_json::Map<String, Value>) {
     for (k, v) in values {
         match (into.get_mut(k), v) {
             (Some(Value::Object(old)), Value::Object(new)) => {
@@ -255,12 +267,99 @@ mod tests {
             }
             n += 1;
         }
-        // (The Configuration window; the animation dock is gone)
-        assert!(n >= 1);
+        // (The Configuration window and the Tracking Profiles dock)
+        assert!(n >= 2);
+    }
+
+    /// The tests that change the settings, one at a time
+    static SETTINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Stands for Theater Scene's `ui`: presses `click`, types `typed` in the
+    /// box whose hint starts with "VR", keeps every text drawn
+    #[derive(Clone, Default)]
+    struct FakeUi {
+        click: String,
+        typed: String,
+        drawn: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[test]
+    fn the_profiles_dock_saves_and_changes_profiles() {
+        use rhai::{Dynamic, Engine, Map, Scope};
+        let _one = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = config::get();
+        let mut engine = Engine::new();
+        engine.set_max_expr_depths(64, 32);
+        engine.register_type::<FakeUi>();
+        for name in ["button", "wide_button"] {
+            engine.register_fn(name, |ui: &mut FakeUi, t: &str| {
+                ui.drawn.lock().unwrap().push(t.into());
+                ui.click == t
+            });
+        }
+        for name in ["label", "small", "strong"] {
+            engine.register_fn(name, |ui: &mut FakeUi, t: &str| ui.drawn.lock().unwrap().push(t.into()));
+        }
+        engine.register_fn("colored", |ui: &mut FakeUi, t: &str, _: i64| ui.drawn.lock().unwrap().push(t.into()));
+        engine.register_fn("text_box", |_: &mut FakeUi, t: &str| t.to_string());
+        engine.register_fn("text_box", |ui: &mut FakeUi, t: &str, _: &str| if ui.typed.is_empty() { t.to_string() } else { ui.typed.clone() });
+        engine.register_fn("entered", |_: &mut FakeUi| false);
+        engine.register_fn("section", |_: &mut FakeUi, _: &str| true);
+        for name in ["row", "end", "separator"] {
+            engine.register_fn(name, |_: &mut FakeUi| {});
+        }
+        engine.register_fn("repaint_after", |_: &mut FakeUi, _: f64| {});
+        engine.register_fn("call_proc", |_: &str, args: Map| -> Dynamic { Engine::new().parse_json(answer(&rhai::format_map_as_json(&args)), true).unwrap().into() });
+        let ast = engine.compile(std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("theater-scripts/puppet_profiles_dock.rhai")).unwrap()).unwrap();
+        let mut this = Dynamic::from(Map::new());
+        fn options(this: &mut Dynamic) -> rhai::CallFnOptions<'_> {
+            rhai::CallFnOptions::new().eval_ast(false).bind_this_ptr(this)
+        }
+        let _ = engine.call_fn_with_options::<Dynamic>(options(&mut this), &mut Scope::new(), &ast, "init", ()).unwrap();
+        // A click (and what's typed), then what the dock shows after it
+        let mut press = |click: &str, typed: &str| -> String {
+            let mut drawn = String::new();
+            for (click, typed) in [(click, typed), ("", "")] {
+                let ui = FakeUi { click: click.into(), typed: typed.into(), ..Default::default() };
+                let _ = engine.call_fn_with_options::<Dynamic>(options(&mut this), &mut Scope::new(), &ast, "ui", (ui.clone(),)).unwrap();
+                drawn = ui.drawn.lock().unwrap().join("|");
+            }
+            drawn
+        };
+        let smoothing = |v: f32| config::set(config::Config { smoothing: v, ..config::get() });
+
+        assert!(press("", "").contains("No profile yet"));
+        assert!(press("➕ Save as new", " ").contains("give it a name first"));
+        smoothing(0.1);
+        assert!(press("➕ Save as new", "Desk").contains("✔ Desk|"));
+        smoothing(0.9);
+        assert!(press("", "").contains("✔ Desk (changed)"));
+        assert!(press("➕ Save as new", "VR").contains("Desk|✔ VR|"));
+        // One click from one to the other
+        press("Desk", "");
+        assert_eq!(config::get().smoothing, 0.1);
+        // Changed: undone, then asked about when leaving it
+        smoothing(0.5);
+        assert!(!press("↩ Undo changes", "").contains("(changed)"));
+        assert_eq!(config::get().smoothing, 0.1);
+        smoothing(0.4);
+        assert!(press("VR", "").contains("\"Desk\" has unsaved changes."));
+        assert_eq!(config::get().smoothing, 0.4, "nothing changes before the answer");
+        press("Save them, then VR", "");
+        assert_eq!(config::get().smoothing, 0.9);
+        press("Desk", "");
+        assert_eq!(config::get().smoothing, 0.4, "saved on leaving it");
+        // Deleting asks first; the tracking stays
+        assert!(press("🗑 Delete Desk", "").contains("Delete \"Desk\"?"));
+        let after = press("Delete", "");
+        assert!(!after.contains("Desk|") && after.contains("VR"), "{after}");
+        assert_eq!(config::get().smoothing, 0.4);
+        config::set(before);
     }
 
     #[test]
     fn the_configuration_window_changes_settings() {
+        let _one = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
         // A nested one keeps what isn't given
         let mut v = json!({ "ifacialmocap": { "enabled": false, "ip": "1.2.3.4", "port": 49983 }, "mirror": false });
         merge(&mut v, json!({ "ifacialmocap": { "enabled": true }, "mirror": true }).as_object().unwrap());

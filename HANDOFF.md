@@ -103,10 +103,14 @@ MediaPipe notes:
   on the avatar's own skeleton, exported in its GLB. Puppet plays them as
   they are (`src/animation.rs`): a looping one in place of the idle motion
   (the source's "Animation" setting) and one played once over it. Tracking
-  still goes over both. **Do not build Mixamo/FBX import or retargeting in
+  goes over the looping one. **A clip played once outweighs the tracking**
+  (the owner's decision) on what it moves (`animation::Moves`): the head, the
+  body (hips, spine and legs together), each arm, each hand's fingers, the
+  mouth, the eyes; the rest stays tracked. A bone Blender keyed but that never
+  leaves its rest isn't moved. **Do not build Mixamo/FBX import or retargeting in
   Puppet**; if retargeting help is ever wanted, it belongs in Theater Rig.
   Shape key clips play too (matched by
-  the key's name, the stronger of clip and tracking wins); a face-only clip
+  the key's name, for the looping one the stronger of clip and tracking wins); a face-only clip
   leaves the idle body motion on. With Blender's "NLA tracks" export, a
   clip is named after its NLA track, not its action.
 - **Also draw 1, 2…** (source settings, as many as added with the "Add a
@@ -178,6 +182,14 @@ MediaPipe notes:
   and controllers) and `theater_puppet_command` (`avatar` / `avatar_set`:
   a source's AVATAR_SETTINGS in source.rs). Those per-avatar settings are no
   longer in the source's properties.
+- Tracking profiles: `theater-scripts/puppet_profiles_dock.rhai` (KIND
+  "dock") over `src/tracking/profiles.rs`, through the same procedure's
+  `profiles` / `profile_…` actions. A profile is tracking.json without its
+  SHARED settings (addresses, ports, pairing code, Python, height) plus each
+  Puppet's AVATAR_SETTINGS by source name (not `animation_folder`); kept in
+  plugin_config\theater-puppet\tracking_profiles.json, changed only when
+  saved. A settings change restarts only the inputs it touches
+  (`tracking::start_changed`).
 - Puppet adds no menu item itself (the Tracking… window, OBS properties on
   a private source, is gone; `tracking/menu.rs` keeps only `function` and
   `cameras`). Theater Scene puts each script's entry in the part of the

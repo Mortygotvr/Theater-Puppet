@@ -256,24 +256,22 @@ fn without_live(c: &Config) -> Config {
     Config { ifacialmocap_remove_smile: 0.0, leap_height: 0.0, leap_forward: 0.0, telemetry_scale: 0.0, telemetry_brows: 0.0, telemetry_feel: VrFeel::default(), steamvr_feel: VrFeel::default(), mirror: false, head_strength: 0.0, head_nod: 0.0, spine_lean: 0.0, torso_follow: 0.0, smoothing: 0.0, ..c.clone() }
 }
 
-/// New settings: kept, saved, and the inputs restarted with them (when
-/// more than the live settings changed)
+/// New settings: kept, saved, and the inputs whose own settings changed
+/// restarted with them (the live ones restart nothing)
 pub fn set(config: Config) {
-    let restart = {
+    let old = {
         let mut cached = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
         if cached.as_ref() == Some(&config) {
             return;
         }
-        let restart = cached.as_ref().is_none_or(|old| without_live(old) != without_live(&config));
-        *cached = Some(config.clone());
-        restart
+        cached.replace(config.clone())
     };
     if !cfg!(test) {
         if let Ok(json) = serde_json::to_string_pretty(&config) {
             let _ = std::fs::write(file(), json);
         }
-        if restart {
-            super::start();
+        if old.as_ref().is_none_or(|old| without_live(old) != without_live(&config)) {
+            super::start_changed(old.as_ref(), &config);
         }
     }
 }

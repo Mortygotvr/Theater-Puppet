@@ -30,6 +30,7 @@ pub mod leap;
 pub mod mediapipe;
 pub mod network;
 pub mod menu;
+pub mod profiles;
 pub mod steamvr;
 pub mod telemetry;
 
@@ -471,16 +472,39 @@ pub fn from_unity_euler(x: f32, y: f32, z: f32) -> Quat {
 
 /// Starts (or restarts, after its settings changed) every enabled input.
 pub fn start() {
-    let cfg = config::get();
-    ifacialmocap::restart(&cfg);
-    steamvr::restart(&cfg);
-    telemetry::restart(&cfg);
-    leap::restart(&cfg);
-    mediapipe::restart(&cfg);
-    gamepad::restart(&cfg.controller);
-    desk::restart(&cfg.desk);
-    network::restart(&cfg.network);
-    crate::lipsync::restart(&cfg.microphone);
+    start_changed(None, &config::get());
+}
+
+/// Restarts the inputs whose own settings differ from `old`'s (None: all of
+/// them): changing profile mid-stream, the phone kept in both doesn't drop out
+pub fn start_changed(old: Option<&config::Config>, cfg: &config::Config) {
+    if old.is_none_or(|o| o.ifacialmocap != cfg.ifacialmocap) {
+        ifacialmocap::restart(cfg);
+    }
+    if old.is_none_or(|o| o.steamvr != cfg.steamvr) {
+        steamvr::restart(cfg);
+    }
+    if old.is_none_or(|o| o.telemetry != cfg.telemetry) {
+        telemetry::restart(cfg);
+    }
+    if old.is_none_or(|o| (o.leap, o.leap_on_head) != (cfg.leap, cfg.leap_on_head)) {
+        leap::restart(cfg);
+    }
+    if old.is_none_or(|o| (o.mediapipe, &o.camera, &o.python, o.assign, o.user_height) != (cfg.mediapipe, &cfg.camera, &cfg.python, cfg.assign, cfg.user_height)) {
+        mediapipe::restart(cfg);
+    }
+    if old.is_none_or(|o| o.controller != cfg.controller) {
+        gamepad::restart(&cfg.controller);
+    }
+    if old.is_none_or(|o| o.desk != cfg.desk) {
+        desk::restart(&cfg.desk);
+    }
+    if old.is_none_or(|o| o.network != cfg.network) {
+        network::restart(&cfg.network);
+    }
+    if old.is_none_or(|o| o.microphone != cfg.microphone) {
+        crate::lipsync::restart(&cfg.microphone);
+    }
 }
 
 #[cfg(test)]

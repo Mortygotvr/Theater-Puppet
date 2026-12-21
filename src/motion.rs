@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 
+use crate::animation::Taken;
 use crate::ik::Skeleton;
 use crate::model::Model;
 use crate::pose::{self, Pose};
@@ -212,6 +213,8 @@ pub struct Rig {
     rest: Pose,
     springs: Springs,
     skeleton: Skeleton,
+    /// The bones tracking moves, and what each is of: a clip played once takes them back
+    trackable: Vec<(usize, Taken)>,
     time: f32,
     /// The turn the body has now, easing toward the setting
     yaw: f32,
@@ -326,7 +329,9 @@ impl Rig {
         let points = model.primitives.iter().map(|p| vec![[0.0; 4]; p.positions.len()]).collect();
         let normals = model.primitives.iter().map(|p| vec![[0.0; 4]; p.positions.len()]).collect();
         let morph = vec![0.0; model.morph_names.len()];
+        let trackable = model.nodes.iter().enumerate().filter_map(|(i, n)| Some((i, Taken::of(&n.name)?))).collect();
         Rig {
+            trackable,
             rest: pose.clone(),
             model,
             pose,
@@ -542,7 +547,8 @@ impl Rig {
             let anchor = chest_bone.map(|c| turn * self.rest.position(c)).unwrap_or(rest_head * 0.8);
             prop.place_desk(anchor, turn, rest_head.y / 1.5, motion.desk_offset);
         } else if let Some(prop) = self.prop.as_mut() {
-            prop.fade(self.pad.is_some(), dt);
+            // (Put away while a clip played once has both arms)
+            prop.fade(self.pad.is_some() && !self.player.busy_arms(), dt);
             let rest_head = self.skeleton.rest_head();
             let (chest, chest_turn) = self.chest_last.unwrap_or_else(|| (chest_bone.map(|c| turn * self.rest.position(c)).unwrap_or(rest_head * 0.8), turn));
             prop.hand_roll = motion.hand_roll;
@@ -557,7 +563,27 @@ impl Rig {
             let made = Quat::IDENTITY.slerp(q, config.head_strength.clamp(0.0, 1.5));
             crate::ik::nod_damped(made, config.head_nod)
         });
-        self.skeleton.apply(&model, &mut self.pose, &targets, 1.0, config.spine_lean, config.torso_follow);
+        // A clip played once outweighs the tracking on what it moves: the body
+        // no longer goes after the head, and its bones go back to the clip's
+        let body = 1.0 - self.player.taken(Taken::Body);
+        if body < 1.0 {
+            let at = |b: Option<usize>| b.map(|b| self.pose.position(b));
+            targets.head_position = targets.head_position.zip(at(bones.head)).filter(|_| body > 0.0).map(|(p, now)| now.lerp(p, body));
+        }
+        let clip: Vec<(usize, f32, Quat, Vec3)> = self
+            .trackable
+            .iter()
+            .map(|&(n, part)| (n, self.player.taken(part), self.pose.rotation[n], self.pose.translation[n]))
+            .filter(|(_, w, ..)| *w > 0.0)
+            .collect();
+        self.skeleton.apply(&model, &mut self.pose, &targets, 1.0, config.spine_lean, config.torso_follow * body);
+        if !clip.is_empty() {
+            for (n, w, turn, place) in clip {
+                self.pose.rotation[n] = self.pose.rotation[n].slerp(turn, w).normalize();
+                self.pose.translation[n] = self.pose.translation[n].lerp(place, w);
+            }
+            self.pose.update_world(&model);
+        }
         self.shapes(&targets, idle);
 
         let pose = &mut self.pose;
@@ -806,6 +832,29 @@ impl Rig {
             if let Some(m) = self.arkit[i].filter(|m| !done.contains(m)) {
                 self.morph[m] *= keep;
                 done.push(m);
+            }
+        }
+        // A clip played once that moves the mouth, or the eyes, has all of it:
+        // what's tracked (and the microphone's) goes, but for the keys it
+        // drives itself (it takes those as it fades in)
+        let (mouth, eyes) = self.player.taken_face();
+        if mouth > 0.0 || eyes > 0.0 {
+            let mut done = Vec::new();
+            for (i, name) in ARKIT.iter().enumerate() {
+                let (m, e) = crate::animation::face_parts(name);
+                let keep = 1.0 - (if m { mouth } else { 0.0 }).max(if e { eyes } else { 0.0 });
+                self.face.arkit[i] *= keep;
+                if let Some(k) = self.arkit[i].filter(|k| !done.contains(k) && !self.player.drives(*k)) {
+                    self.morph[k] *= keep;
+                    done.push(k);
+                }
+            }
+            for (name, w) in self.face.named.iter_mut() {
+                *w *= 1.0 - mouth;
+                if let Some(k) = self.model.morph(name).filter(|k| !done.contains(k) && !self.player.drives(*k)) {
+                    self.morph[k] *= 1.0 - mouth;
+                    done.push(k);
+                }
             }
         }
         // The avatar's own animations' shape keys
@@ -1177,6 +1226,88 @@ mod tests {
             assert!(most > 0.5, "the smile hardly showed ({most})");
             assert_eq!(rig.morph[smile], 0.0);
         }
+    }
+
+    /// THEATER_PUPPET_GLB=<an avatar>: a clip played once has the parts it
+    /// moves, tracked or not; the others stay tracked, and it gives them back
+    #[test]
+    fn a_clip_played_once_outweighs_the_tracking() {
+        use crate::animation::{Channel, Clip, Control, Values};
+        let Ok(path) = std::env::var("THEATER_PUPPET_GLB") else { return };
+        let mut model = crate::model::load(std::path::Path::new(&path)).unwrap();
+        let turned = |model: &Model, bones: &[&str]| -> Vec<Channel> {
+            bones
+                .iter()
+                .map(|b| {
+                    let n = model.node(b).unwrap();
+                    let q = model.nodes[n].rotation * Quat::from_rotation_x(0.6);
+                    Channel { node: n, times: vec![0.0, 2.0], values: Values::Rotation(vec![q, q]), step: false }
+                })
+                .collect()
+        };
+        let clip = |name: &str, channels| Clip { name: name.into(), start: 0.0, duration: 2.0, channels, contacts: Vec::new(), file: None };
+        let all = ["Hips", "Spine", "Neck", "Head", "LeftArm", "RightArm", "LeftUpLeg"];
+        // As Blender exports it: every bone keyed, only the right arm moved
+        let mut arm = turned(&model, &["RightArm"]);
+        for b in ["Hips", "Head", "LeftArm"] {
+            let n = model.node(b).unwrap();
+            arm.push(Channel { node: n, times: vec![0.0], values: Values::Rotation(vec![model.nodes[n].rotation]), step: false });
+        }
+        let whole = turned(&model, &all);
+        model.clips = vec![clip("Whole", whole), clip("Arm", arm)];
+        let model = Arc::new(model);
+        let config = tracking::config::Config { smoothing: 0.0, ..Default::default() };
+        let head = model.node("Head").unwrap();
+        let hands = [model.node("LeftHand").unwrap(), model.node("RightHand").unwrap()];
+        let chest = model.node("Spine1").unwrap();
+        let place = |x: f32| Some(Target { position: Vec3::new(x, 1.2, 0.4), rotation: Quat::from_rotation_y(0.4) });
+        let tracked = Snapshot {
+            head_turn: Some(Quat::from_rotation_y(0.7)),
+            head_position: Some(Vec3::new(0.15, 1.3, 0.2)),
+            left_hand: place(0.25),
+            right_hand: place(-0.25),
+            ..Default::default()
+        };
+        // Its pose, and the most a bone turned in one frame
+        let run = |name: &str, tracked: &Snapshot, frames: usize| {
+            let mut rig = Rig::new(model.clone());
+            for _ in 0..40 {
+                rig.step_with(1.0 / 60.0, still(), tracked, &config);
+            }
+            let mut control = Control { play: Some(name.to_string()), ..Default::default() };
+            rig.player.sync(&model, &mut control);
+            let mut jump = 0.0f32;
+            for _ in 0..frames {
+                let before = rig.pose.rotation.clone();
+                rig.step_with(1.0 / 60.0, still(), tracked, &config);
+                for (n, _) in &rig.trackable {
+                    jump = jump.max(before[*n].angle_between(rig.pose.rotation[*n]));
+                }
+            }
+            (rig.pose.clone(), jump)
+        };
+        let nothing = Snapshot::default();
+        let apart = |a: &Pose, b: &Pose, n: usize| (a.position(n) - b.position(n)).length().max(a.world_rotation(n).angle_between(b.world_rotation(n)));
+
+        // The whole body's: as if nothing was tracked
+        let (alone, over) = (run("Whole", &nothing, 60).0, run("Whole", &tracked, 60).0);
+        for n in [head, chest, hands[0], hands[1]] {
+            assert!(apart(&alone, &over, n) < 1e-2, "{} is {} off the clip", model.nodes[n].name, apart(&alone, &over, n));
+        }
+        // The right arm's: the head and the left hand stay tracked, the arm is the clip's
+        let (before, over) = (run("None", &tracked, 60).0, run("Arm", &tracked, 60).0);
+        for n in [head, chest, hands[0]] {
+            assert!(apart(&before, &over, n) < 1e-3, "{} left its tracking", model.nodes[n].name);
+        }
+        let arm = model.node("RightArm").unwrap();
+        assert!(over.rotation[arm].angle_between(model.nodes[arm].rotation * Quat::from_rotation_x(0.6)) < 1e-2);
+        // Over: tracked again, without a jump on the way
+        let (after, jump) = run("Whole", &tracked, 180);
+        for n in [head, chest, hands[0], hands[1]] {
+            assert!(apart(&before, &after, n) < 1e-3, "{} didn't come back", model.nodes[n].name);
+        }
+        println!("at most {jump} rad in a frame");
+        assert!(jump < 0.4, "a bone jumped {jump} rad");
     }
 
     /// THEATER_PUPPET_GLB=<an avatar> THEATER_PUPPET_HAIR_GLB=<its hair as an Also draw GLB alone>

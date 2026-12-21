@@ -5,8 +5,9 @@
 //!
 //! Two layers: the source's looping clip (its "Animation" setting) in place
 //! of the idle motion, and a clip played once over it (the dock, a redeem),
-//! after which it goes back. Each fades in and out. What's tracked still
-//! goes over both, part by part.
+//! after which it goes back. Each fades in and out. What's tracked goes over
+//! the looping one, part by part; a clip played once outweighs the tracking on
+//! the parts it moves (`Moves`), and leaves it the others.
 //!
 //! Driven by Theater Control Panel and Scene through remote.rs.
 
@@ -203,6 +204,92 @@ impl Clip {
     }
 }
 
+/// What of the avatar tracking moves, each taken whole by a clip played once
+/// that moves any of it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// The neck and head
+    Head,
+    /// The hips, spine and legs (a tracked head's place moves them all)
+    Body,
+    /// Shoulder to hand: 0 the left, 1 the right
+    Arm(usize),
+    Fingers(usize),
+}
+
+impl Taken {
+    /// Which of them a bone is of (None: tracking doesn't move it)
+    pub fn of(bone: &str) -> Option<Taken> {
+        match bone {
+            "Neck" | "Head" => return Some(Taken::Head),
+            "Hips" | "Spine" | "Spine1" | "Spine2" => return Some(Taken::Body),
+            _ => {}
+        }
+        let (side, part) = match (bone.strip_prefix("Left"), bone.strip_prefix("Right")) {
+            (Some(p), _) => (0, p),
+            (_, Some(p)) => (1, p),
+            _ => return None,
+        };
+        match part {
+            "UpLeg" | "Leg" | "Foot" => Some(Taken::Body),
+            "Shoulder" | "Arm" | "ForeArm" | "Hand" => Some(Taken::Arm(side)),
+            p if ["HandThumb", "HandIndex", "HandMiddle", "HandRing", "HandPinky"].iter().any(|f| p.starts_with(f)) => Some(Taken::Fingers(side)),
+            _ => None,
+        }
+    }
+}
+
+/// The parts of the face a shape key is of: (the mouth, the eyes and brows)
+pub fn face_parts(key: &str) -> (bool, bool) {
+    let k = key.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| k.contains(w));
+    let whole = k.starts_with("fcl_all");
+    (whole || has(&["mouth", "jaw", "mth", "cheek", "tongue"]), whole || has(&["eye", "brow", "brw"]))
+}
+
+/// What a clip moves. Blender keys every bone, moved or not: one that never
+/// leaves its rest isn't moved by it, and stays with the tracking.
+#[derive(Clone, Debug, Default)]
+pub struct Moves {
+    parts: Vec<Taken>,
+    /// Shape keys (morph_names' places)
+    keys: Vec<usize>,
+    mouth: bool,
+    eyes: bool,
+}
+
+impl Moves {
+    pub fn of(model: &Model, clip: &Clip) -> Moves {
+        let mut out = Moves::default();
+        for c in &clip.channels {
+            if let Values::Weights { targets, values } = &c.values {
+                for (t, m) in targets.iter().enumerate() {
+                    let Some(m) = *m else { continue };
+                    if !out.keys.contains(&m) && values.iter().skip(t).step_by(targets.len()).any(|v| v.abs() > 0.01) {
+                        out.keys.push(m);
+                        let (mouth, eyes) = model.morph_names.get(m).map_or((false, false), |n| face_parts(n));
+                        out.mouth |= mouth;
+                        out.eyes |= eyes;
+                    }
+                }
+                continue;
+            }
+            let Some(node) = model.nodes.get(c.node) else { continue };
+            let Some(part) = Taken::of(&node.name).filter(|p| !out.parts.contains(p)) else { continue };
+            let moved = match &c.values {
+                Values::Rotation(v) => v.iter().any(|q| q.angle_between(node.rotation) > 0.02),
+                // (against the bone's own length: a skeleton may be in centimetres)
+                Values::Translation(v) => v.iter().any(|p| (*p - node.translation).length() > node.translation.length() * 0.01 + 1e-4),
+                _ => false,
+            };
+            if moved {
+                out.parts.push(part);
+            }
+        }
+        out
+    }
+}
+
 /// A clip playing: which, how far in, how much of it shows
 #[derive(Clone, Copy, Debug)]
 struct Layer {
@@ -247,6 +334,8 @@ pub struct Player {
     base: Option<Layer>,
     old_base: Option<Layer>,
     once: Option<Layer>,
+    /// What the clip playing once moves
+    moves: Moves,
 }
 
 impl Player {
@@ -274,6 +363,7 @@ impl Player {
             // Again from its start (a clip already showing doesn't fade in again)
             let weight = self.once.filter(|o| o.clip == clip).map(|o| o.weight).unwrap_or(0.0);
             self.once = Some(Layer { weight, ..Layer::new(clip) });
+            self.moves = Moves::of(model, &model.clips[clip]);
         }
         if std::mem::take(&mut control.stop) {
             if let Some(o) = self.once.as_mut() {
@@ -324,10 +414,41 @@ impl Player {
         shown
     }
 
-    /// The clips' shape keys over `morph`
+    /// How much of `part` the clip playing once has taken from the tracking (0..1)
+    pub fn taken(&self, part: Taken) -> f32 {
+        self.once.filter(|_| self.moves.parts.contains(&part)).map_or(0.0, |o| o.weight)
+    }
+
+    /// How much of the face it has taken: (the mouth, the eyes and brows)
+    pub fn taken_face(&self) -> (f32, f32) {
+        let w = self.once.map_or(0.0, |o| o.weight);
+        (if self.moves.mouth { w } else { 0.0 }, if self.moves.eyes { w } else { 0.0 })
+    }
+
+    /// The clip playing once moves both arms (nothing is held during it)
+    pub fn busy_arms(&self) -> bool {
+        self.once.is_some_and(|o| !o.leaving) && (0..2).all(|s| self.moves.parts.contains(&Taken::Arm(s)))
+    }
+
+    /// The clip playing once drives this shape key itself
+    pub fn drives(&self, key: usize) -> bool {
+        self.once.is_some() && self.moves.keys.contains(&key)
+    }
+
+    /// The clips' shape keys over `morph`: the looping one's where it's the
+    /// stronger; the ones the clip played once moves, in place of what's there
     pub fn apply_shapes(&self, model: &Model, morph: &mut [f32]) {
-        for l in [self.old_base, self.base, self.once].into_iter().flatten() {
+        for l in [self.old_base, self.base].into_iter().flatten() {
             model.clips[l.clip].apply_shapes(morph, l.time, l.weight);
+        }
+        if let Some(o) = self.once {
+            let mut own = vec![0.0; morph.len()];
+            model.clips[o.clip].apply_shapes(&mut own, o.time, 1.0);
+            for &k in &self.moves.keys {
+                if let (Some(w), Some(v)) = (morph.get_mut(k), own.get(k)) {
+                    *w += (v - *w) * o.weight;
+                }
+            }
         }
     }
 }
@@ -449,6 +570,54 @@ mod tests {
         assert_eq!(pose.translation[0], Vec3::ZERO);
         player.sync(&model, &mut control);
         assert_eq!(control.playing, "");
+    }
+
+    #[test]
+    fn bones_and_keys_belong_to_what_tracking_moves() {
+        assert_eq!(Taken::of("Head"), Some(Taken::Head));
+        assert_eq!(Taken::of("RightLeg"), Some(Taken::Body));
+        assert_eq!(Taken::of("LeftHand"), Some(Taken::Arm(0)));
+        assert_eq!(Taken::of("RightHandIndex2"), Some(Taken::Fingers(1)));
+        assert_eq!(Taken::of("Hair_1"), None);
+        assert_eq!(face_parts("jawOpen"), (true, false));
+        assert_eq!(face_parts("Fcl_BRW_Angry"), (false, true));
+        assert_eq!(face_parts("Fcl_ALL_Joy"), (true, true));
+        assert_eq!(face_parts("Hat"), (false, false));
+    }
+
+    #[test]
+    fn a_bone_keyed_at_its_rest_isnt_moved() {
+        let mut still = lift("Still", 1.0);
+        still.channels[0].values = Values::Translation(vec![Vec3::ZERO, Vec3::ZERO]);
+        let model = model_with(vec![still, lift("Jump", 1.0)]);
+        let taken = |name: &str| {
+            let (mut player, mut control) = (Player::default(), Control { play: Some(name.into()), ..Default::default() });
+            player.sync(&model, &mut control);
+            for _ in 0..30 {
+                player.step(&model, 1.0 / 60.0);
+            }
+            player.taken(Taken::Body)
+        };
+        assert_eq!(taken("Still"), 0.0);
+        assert_eq!(taken("Jump"), 1.0);
+    }
+
+    #[test]
+    fn a_once_clip_s_shape_keys_replace_the_tracked_ones() {
+        let mut clip = lift("Smile", 1.0);
+        // The first key goes to 0.2, the second is keyed but never moves
+        clip.channels[0].values = Values::Weights { targets: vec![Some(0), Some(1)], values: vec![0.2, 0.0, 0.2, 0.0] };
+        let mut model = model_with(vec![clip]);
+        model.morph_names = vec!["mouthSmile".into(), "eyeBlink".into()];
+        let (mut player, mut control) = (Player::default(), Control { play: Some("Smile".into()), ..Default::default() });
+        player.sync(&model, &mut control);
+        for _ in 0..30 {
+            player.step(&model, 1.0 / 60.0);
+        }
+        let mut morph = [0.9, 0.7];
+        player.apply_shapes(&model, &mut morph);
+        assert!((morph[0] - 0.2).abs() < 1e-6 && morph[1] == 0.7, "{morph:?}");
+        assert_eq!(player.taken_face(), (1.0, 0.0));
     }
 
     #[test]
