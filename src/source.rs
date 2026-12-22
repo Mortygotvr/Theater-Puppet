@@ -24,6 +24,8 @@ const ID: &CStr = c"theater_puppet";
 const NAME: &CStr = c"\u{1F3AD} Theater Puppet";
 
 const S_FILE: &CStr = c"file";
+/// The avatar's script (avatar_script.rs), a .rhai file
+const S_SCRIPT: &CStr = c"avatar_script";
 /// GLBs drawn with the avatar in its picture, copying its pose ("Also
 /// draw" 1, 2…: as many as added): how many, and each one's file, Show and
 /// group (of a group, only one shows: remote.rs). Slot 0 is the avatar.
@@ -385,6 +387,8 @@ struct Puppet {
     file_written: Mutex<u64>,
     /// Seconds since its Camera filter was looked for (camera::ensure)
     camera_checked: Mutex<f32>,
+    /// The avatar's script, given to each rig made (avatar_script.rs)
+    script: Mutex<Option<Arc<Mutex<crate::avatar_script::Script>>>>,
     extra_generation: Arc<AtomicU64>,
     extra_loaded: Arc<Mutex<Option<(u64, Vec<(usize, Arc<Model>)>)>>>,
     /// Each loaded extra with its slot (1, 2…)
@@ -675,6 +679,9 @@ unsafe extern "C" fn reload_glbs(_props: Ptr, _button: Ptr, data: Ptr) -> bool {
     puppet.file.lock().unwrap().clear();
     puppet.extra_files.lock().unwrap().clear();
     puppet.anim_stamp.lock().unwrap().clear();
+    if let Some(script) = puppet.script.lock().unwrap().as_ref() {
+        script.lock().unwrap().reload_soon();
+    }
     crate::log("[Puppet] 🔄 Reloading the GLBs");
     let api = obs::api();
     unsafe {
@@ -761,6 +768,20 @@ unsafe extern "C" fn get_properties(data: Ptr) -> Ptr {
     unsafe {
         let props = (api.obs_properties_create)();
         (api.obs_properties_add_path)(props, S_FILE.as_ptr(), c"Avatar (GLB from Theater Rig)".as_ptr(), obs::OBS_PATH_FILE, c"glTF avatar (*.glb *.gltf)".as_ptr(), std::ptr::null());
+        // Its script: how it moves and changes, over the tracking (avatar_script.rs)
+        (api.obs_properties_add_path)(props, S_SCRIPT.as_ptr(), c"Avatar script (Rhai: its shapes, its movement…)".as_ptr(), obs::OBS_PATH_FILE, c"Rhai script (*.rhai)".as_ptr(), std::ptr::null());
+        if !data.is_null() {
+            let status = (&*(data as *const Puppet)).script.lock().unwrap().as_ref().map(|s| s.lock().unwrap().status());
+            let line = match status {
+                Some(s) if s.is_empty() => Some("📜 The script runs. Saved, it reloads by itself.".to_string()),
+                Some(s) => Some(format!("⚠️ The script: {s} (the last good version runs; fix and save)")),
+                None => None,
+            };
+            if let Some(line) = line {
+                let line = cstring(&line);
+                (api.obs_properties_add_text)(props, c"script_status".as_ptr(), line.as_ptr(), obs::OBS_TEXT_INFO);
+            }
+        }
         (api.obs_properties_add_bool)(props, shown_key(0).as_ptr(), c"Show the avatar".as_ptr());
         // A GLB exported again to the same file: read again (nothing is watched)
         (api.obs_properties_add_button2)(props, c"reload".as_ptr(), c"\u{1F504} Reload GLBs (after exporting again)".as_ptr(), reload_glbs, data);
@@ -896,7 +917,7 @@ unsafe extern "C" fn get_properties(data: Ptr) -> Ptr {
                 (api.obs_property_set_visible)(g, s.id == current[slot]);
             }
         }
-        let folder = cstring(&format!("Your own styles (.rhai) go in {}", crate::config_dir().join("styles").display()));
+        let folder = cstring(&format!("Your own styles (.rhai): added in Puppet Configuration → 🎨 Shaders, or put in {}", crate::config_dir().join("styles").display()));
         (api.obs_properties_add_text)(props, c"styles_info".as_ptr(), folder.as_ptr(), obs::OBS_TEXT_INFO);
 
         // Filters: on the whole avatar as one picture, after the styles
@@ -928,7 +949,7 @@ unsafe extern "C" fn get_properties(data: Ptr) -> Ptr {
                 (api.obs_property_set_visible)(g, f.id == current_filters[slot]);
             }
         }
-        let folder = cstring(&format!("Your own filters (.rhai) go in {} (Theater Scene's are listed too)", crate::config_dir().join("filters").display()));
+        let folder = cstring(&format!("Your own filters (.rhai): added in Puppet Configuration → 🎨 Shaders, or put in {} (Theater Scene's are listed too, when it's installed)", crate::config_dir().join("filters").display()));
         (api.obs_properties_add_text)(props, c"filters_info".as_ptr(), folder.as_ptr(), obs::OBS_TEXT_INFO);
 
         // The springs' tuning: the kinds the avatar has (each Also draw GLB's are in its box)
@@ -1112,6 +1133,7 @@ unsafe extern "C" fn create(settings: Ptr, source: Ptr) -> Ptr {
         extra_files: Mutex::new(Vec::new()),
         file_written: Mutex::new(0),
         camera_checked: Mutex::new(1.0),
+        script: Mutex::new(None),
         extra_generation: Arc::new(AtomicU64::new(0)),
         extra_loaded: Arc::new(Mutex::new(None)),
         extras: Mutex::new(Vec::new()),
@@ -1332,6 +1354,19 @@ unsafe extern "C" fn update(data: Ptr, settings: Ptr) {
             .ok();
     }
     drop(current_extras);
+
+    // Its script: a new file picked starts it (the same one keeps running, with its memory)
+    {
+        let path = get_string(settings, S_SCRIPT).trim().to_string();
+        let mut script = puppet.script.lock().unwrap();
+        let same = script.as_ref().is_some_and(|s| s.lock().unwrap().path == std::path::Path::new(&path));
+        if !same {
+            *script = (!path.is_empty()).then(|| Arc::new(Mutex::new(crate::avatar_script::Script::new(std::path::Path::new(&path)))));
+            if let Some(rig) = puppet.rig.lock().unwrap().as_mut() {
+                rig.script = script.clone();
+            }
+        }
+    }
 
     let file = get_string(settings, S_FILE);
     let folder = get_string(settings, S_ANIM_FOLDER).trim().to_string();
@@ -1902,7 +1937,9 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
                 Ok((g, m)) => {
                     *gpu = Some(g);
                     // Its skeleton and springs, moved from video_tick on
-                    *puppet.rig.lock().unwrap() = Some(Rig::new(Arc::new(m)));
+                    let mut rig = Rig::new(Arc::new(m));
+                    rig.script = puppet.script.lock().unwrap().clone();
+                    *puppet.rig.lock().unwrap() = Some(rig);
                 }
                 Err(e) => crate::log(&format!("[Puppet] ⚠️ {e}")),
             }
@@ -1943,6 +1980,8 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
     let timing = crate::timing::begin_render();
     // The controller's layer and how much it's held (set below)
     let mut prop_fade: Option<(usize, f32)> = None;
+    // What the avatar script shows (set below)
+    let mut look = crate::avatar_script::Look::default();
     // This frame's pose
     if let Some(rig) = puppet.rig.lock().unwrap().as_mut() {
         if rig.dirty {
@@ -1963,14 +2002,16 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
             }
             prop_fade = Some((layer, p.weight));
         }
-        // The tiles showing: each material's texture placement
+        // The tiles showing: each material's texture placement (the avatar
+        // script's over the redeems', changing at once: drawn frames)
+        look = rig.look.clone();
         let (tiles, tile_fade) = {
             let r = puppet.remote.lock().unwrap();
-            (r.tiles.clone(), r.tile_fade.clone())
+            (look.tiles_over(&r.tiles), r.tile_fade.clone())
         };
         let models: Vec<Arc<Model>> = std::iter::once(rig.model.clone()).chain(rig.followers.iter().map(|f| f.model.clone())).collect();
         g.set_uvs(|layer, material| {
-            let seconds = tile_fade.iter().find(|(k, _)| *k == (layer, material)).map(|(_, s)| *s).unwrap_or(0.0);
+            let seconds = if look.tiles(layer, material) { 0.0 } else { tile_fade.iter().find(|(k, _)| *k == (layer, material)).map(|(_, s)| *s).unwrap_or(0.0) };
             let base = models.get(layer).and_then(|m| m.materials.get(material)).map(|m| m.uv);
             (base.and_then(|base| crate::remote::tiled(base, &tiles, layer, material)), seconds)
         });
@@ -2003,7 +2044,15 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
             }
             fade[layer] = weight;
         }
+        // The avatar script's `show` on whole GLBs, and on materials
+        for &(layer, v) in &look.layers {
+            if fade.len() <= layer {
+                fade.resize(layer + 1, 1.0);
+            }
+            fade[layer] = fade[layer].min(v);
+        }
         *g.fade.lock().unwrap() = fade;
+        *g.part_fade.lock().unwrap() = look.parts.clone();
     }
     if let Some((_, s)) = shader.as_ref() {
         let view = placed(puppet);

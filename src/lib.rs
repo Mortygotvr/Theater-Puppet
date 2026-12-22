@@ -3,6 +3,7 @@
 //! shape keys, Color<N> slots). This first version draws it at rest.
 
 pub mod animation;
+pub mod avatar_script;
 pub mod blocks;
 pub mod camera;
 pub mod colorfx;
@@ -24,6 +25,7 @@ pub mod pose;
 pub mod render;
 pub mod retarget;
 pub mod snapshot;
+pub mod shaders;
 pub mod source;
 pub mod springs;
 pub mod styles;

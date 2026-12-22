@@ -116,6 +116,8 @@ struct Registry {
     version: u64,
     /// Files that aren't Puppet filters (sources, docks, Scene-only): said once
     skipped: HashMap<PathBuf, SystemTime>,
+    /// Each filter that doesn't load, and why (not the files that aren't filters)
+    errors: HashMap<PathBuf, String>,
 }
 
 static REGISTRY: std::sync::LazyLock<Mutex<Registry>> = std::sync::LazyLock::new(|| Mutex::new(Registry::default()));
@@ -129,6 +131,14 @@ pub fn folders() -> Vec<PathBuf> {
         out.push(data.join("filters"));
     }
     out.push(crate::config_dir().join("filters"));
+    out.extend(scene_folders());
+    out
+}
+
+/// Theater Scene's two filter folders (its plugin's, the user's): read when
+/// they're there. Puppet doesn't need Scene: it runs the files itself
+pub fn scene_folders() -> Vec<PathBuf> {
+    let mut out = Vec::new();
     if let Some(plugins) = crate::data_dir().and_then(|d| d.parent()?.parent().map(Path::to_path_buf)) {
         out.push(plugins.join("theater-scene").join("data").join("filters"));
     }
@@ -185,12 +195,16 @@ fn scan(reg: &mut Registry) {
             Ok(f) => {
                 crate::log(&format!("[Puppet] 🧪 Filter \"{}\" ({}) from {}", f.name, f.id, path.display()));
                 reg.skipped.remove(path);
+                reg.errors.remove(path);
                 filters.push(Arc::new(f));
             }
             Err(e) => {
                 // Sources and docks are Scene's; a broken edit keeps the last good version
                 if reg.skipped.insert(path.clone(), *mtime).is_none() && !e.starts_with("a ") {
                     crate::log(&format!("[Puppet] ⚠️ Filter {}: {e}", path.display()));
+                }
+                if !e.starts_with("a ") {
+                    reg.errors.insert(path.clone(), e);
                 }
                 if let Some(old) = reg.filters.iter().find(|f| &f.path == path) {
                     filters.push(old.clone());
@@ -203,7 +217,22 @@ fn scan(reg: &mut Registry) {
     filters.retain(|f| ids.insert(f.id.clone()));
     filters.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     reg.filters = filters;
+    reg.errors.retain(|p, _| files.iter().any(|(f, _)| f == p));
     reg.seen = files.into_iter().collect();
+}
+
+/// Each filter file that doesn't load, and why (not the files that aren't filters)
+pub fn errors() -> Vec<(PathBuf, String)> {
+    let _ = all();
+    REGISTRY.lock().unwrap().errors.iter().map(|(p, e)| (p.clone(), e.clone())).collect()
+}
+
+/// Every filter file read again at the next look
+pub fn rescan() {
+    let mut reg = REGISTRY.lock().unwrap();
+    reg.seen.clear();
+    reg.skipped.clear();
+    reg.last_scan = None;
 }
 
 #[cfg(test)]

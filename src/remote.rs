@@ -909,6 +909,18 @@ pub fn answer(args: &str) -> String {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
     // The animations library (Configuration → 🎬 Animations): every Puppet's
     match action {
+        // The 🎨 Shaders tab (shaders.rs)
+        "shaders" | "shader_new" | "shader_add" | "shader_open" | "shader_delete" | "shader_reload" => {
+            let out = crate::shaders::act(action, &args);
+            if matches!(action, "shader_new" | "shader_add" | "shader_delete" | "shader_reload") {
+                // The Style and Filter lists of an open properties window, up to date
+                let _ = (crate::styles::all(), crate::filters::all());
+                for (source, _, _) in &puppets {
+                    unsafe { (obs::api().obs_source_update_properties)(*source) };
+                }
+            }
+            return out.to_string();
+        }
         "anim_library" => return crate::retarget::library_listing().to_string(),
         "anim_add" | "anim_remove" => {
             let text = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();

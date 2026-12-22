@@ -165,6 +165,8 @@ api! {
     obs_enum_scenes: fn(EnumProc, Ptr);
     obs_data_set_int: fn(Ptr, *const c_char, i64);
     obs_source_update: fn(Ptr, Ptr);
+    // Its open properties window built again (a style added or deleted shows in the lists)
+    obs_source_update_properties: fn(Ptr);
     obs_source_enabled: fn(Ptr) -> bool;
     obs_filter_get_parent: fn(Ptr) -> Ptr;
     // A filter added by Puppet itself (camera.rs: every Puppet has its Camera filter)

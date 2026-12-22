@@ -6,7 +6,8 @@
 //   every Puppet follows (tracking.json), statuses, calibrations;
 // - theater_puppet_command (src/remote.rs): one Puppet source's own
 //   settings (Follow tracking, the controller's and the desk's place, hands,
-//   models), for the tabs with a "Puppet" list.
+//   models), for the tabs with a "Puppet" list; and Puppet's styles and
+//   filters, for the 🎨 Shaders tab (src/shaders.rs).
 const ID = "theater_puppet_configuration";
 const NAME = "⚙ Puppet Configuration";
 const KIND = "window";
@@ -20,13 +21,17 @@ fn init() {
     this.edits = #{};
     this.lists = #{ cameras: [], controllers: [], audio: [] };
     this.frames = 0;
+    // The 🎨 Shaders tab: the name typed for a new one
+    this.new_name = "";
+    // The file asked about before it's deleted ("": none)
+    this.deleting = "";
 }
 
 fn tabs() {
     [
         ["General", "🎯 General"], ["IFacialMocap", "📱 iFacialMocap"], ["MediaPipe", "📷 MediaPipe"], ["SteamVr", "🥽 SteamVR"],
         ["Telemetry", "📡 VR telemetry"], ["Leap", "🖐 Leap Motion"], ["Controller", "🎮 Controller"], ["Desk", "⌨ Keyboard & mouse"], ["Microphone", "🎤 Microphone"], ["Network", "🌐 Network"],
-        ["Animations", "🎬 Animations"],
+        ["Animations", "🎬 Animations"], ["Shaders", "🎨 Shaders"],
     ]
 }
 
@@ -230,6 +235,101 @@ fn ui(ui) {
     }
 
     switch this.tab {
+        "Shaders" => {
+            ui.strong("Puppet's shaders, written in Rhai");
+            ui.small("Styles shade the avatar in 3D (a Puppet source's Style slots). Filters work on the finished picture (its Filter slots). Puppet runs them itself, so it doesn't need Theater Scene. When Theater Scene is installed, Puppet also loads Scene's filters: the same files work in both.");
+            let r = call_proc("theater_puppet_command", #{ action: "shaders" });
+            if type_of(r) != "map" || !("styles" in r) {
+                ui.small("Theater Puppet isn't loaded.");
+            } else {
+                let act = ();
+                ui.row();
+                this.new_name = ui.text_box(this.new_name, "New one's name, like Soft glow");
+                if ui.button("✨ New style") { act = #{ action: "shader_new", kind: "style", name: this.new_name }; }
+                if ui.button("✨ New filter") { act = #{ action: "shader_new", kind: "filter", name: this.new_name }; }
+                ui.end();
+                ui.row();
+                if ui.button("➕ Add style…") {
+                    let p = pick_file("Add a style", "Rhai style (*.rhai) | *.rhai");
+                    if p != "" { act = #{ action: "shader_add", kind: "style", path: p }; }
+                }
+                if ui.button("➕ Add filter…") {
+                    let p = pick_file("Add a filter", "Rhai filter (*.rhai) | *.rhai");
+                    if p != "" { act = #{ action: "shader_add", kind: "filter", path: p }; }
+                }
+                if ui.button("🔄 Reload all") { act = #{ action: "shader_reload" }; }
+                ui.end();
+                ui.small("Added or made here, a style or filter is in every Puppet's Style or Filter lists (its properties). Edited and saved, it reloads at once.");
+                if this.note != "" { ui.small(this.note); }
+
+                if r.errors.len() > 0 {
+                    ui.separator();
+                    ui.colored("⚠️ Not loaded. Fix and save: it reloads, and the last good version keeps running meanwhile.", 0xFFEF4444);
+                    for e in r.errors {
+                        ui.row();
+                        if ui.button("✏") { act = #{ action: "shader_open", file: e.file }; }
+                        if e.from == "yours" && ui.button("🗑") { act = #{ action: "shader_delete", file: e.file }; }
+                        ui.colored(`${e.file}: ${e.error}`, 0xFFEF4444);
+                        ui.end();
+                    }
+                }
+                for part in [["styles", "🖌 Styles"], ["filters", "🧪 Filters"]] {
+                    ui.separator();
+                    ui.strong(part[1]);
+                    for sh in r[part[0]] {
+                        ui.row();
+                        if sh.from == "yours" {
+                            if ui.button("✏ Edit") { act = #{ action: "shader_open", file: sh.file }; }
+                            if this.deleting == sh.file {
+                                if ui.button("🗑 Yes, delete") { act = #{ action: "shader_delete", file: sh.file }; this.deleting = ""; }
+                                if ui.button("Keep it") { this.deleting = ""; }
+                            } else if ui.button("🗑") {
+                                this.deleting = sh.file;
+                            }
+                        }
+                        let from = switch sh.from { "yours" => "yours", "scene" => "Theater Scene's", _ => "Puppet's" };
+                        ui.label(sh.name);
+                        ui.small(`(${from})`);
+                        ui.end();
+                        if this.deleting == sh.file {
+                            ui.small("Goes to the Recycle Bin. A Puppet using it shows the slot empty until you pick another.");
+                        }
+                    }
+                }
+                ui.separator();
+                if r.scene_found {
+                    let folders = "";
+                    for d in r.scene_folders {
+                        if folders != "" { folders += ", "; }
+                        folders += d;
+                    }
+                    ui.small(`Theater Scene's filters: ${r.scene_filters} loaded, from ${folders}`);
+                } else {
+                    ui.small("Theater Scene isn't installed here: Puppet uses its own shaders and yours. With Scene, its filters are listed here too.");
+                }
+
+                if type_of(act) == "map" {
+                    let got = call_proc("theater_puppet_command", act);
+                    this.note = if type_of(got) != "map" {
+                        "Theater Puppet isn't loaded."
+                    } else if got.error != "" {
+                        `⚠️ ${got.error}`
+                    } else if "file" in got && act.action == "shader_add" {
+                        `Added: ${got.file}`
+                    } else if "file" in got {
+                        `Made ${got.file} (open in your editor)`
+                    } else if act.action == "shader_reload" {
+                        "Every style and filter read again."
+                    } else if act.action == "shader_delete" {
+                        "Moved to the Recycle Bin."
+                    } else {
+                        ""
+                    };
+                    if act.action == "shader_new" && type_of(got) == "map" && got.error == "" { this.new_name = ""; }
+                }
+            }
+            ui.repaint_after(1.0);
+        },
         "Animations" => {
             ui.strong("Animations every Puppet plays");
             ui.small("Mixamo's .dae (downloaded \"With Skin\") or Theater Rig's animation .glb: added here, they're in each Puppet's Animation list and in Scene's redeems, on every avatar.");

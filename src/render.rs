@@ -660,6 +660,8 @@ pub struct Gpu {
     pub capsules: std::sync::Mutex<Vec<(Vec3, Vec3, f32, f32)>>,
     /// How much of each layer shows (0 not drawn, below 1 dissolving; missing: 1)
     pub fade: std::sync::Mutex<Vec<f32>>,
+    /// How much a (layer, material) shows (an avatar script's `show`; missing: 1)
+    pub part_fade: std::sync::Mutex<Vec<((usize, usize), f32)>>,
     /// Where a reflection source is drawn (render_source)
     env_rt: Ptr,
     /// The controller's layer (controller.rs): left out of the parts map
@@ -866,6 +868,7 @@ impl Gpu {
             colors: Default::default(),
             capsules: Default::default(),
             fade: Default::default(),
+            part_fade: Default::default(),
             prop_layer: Default::default(),
             uv_now: Default::default(),
             uv_fade: Default::default(),
@@ -1463,6 +1466,7 @@ impl Gpu {
         let mut first = true;
         let colors = self.colors.lock().unwrap().clone();
         let fade = self.fade.lock().unwrap().clone();
+        let part_fade = self.part_fade.lock().unwrap().clone();
         let uv_now = self.uv_now.lock().unwrap().clone();
         let uv_fade = self.uv_fade.lock().unwrap().clone();
         // Each colour slot's parts at rest, lowest and highest along x, y, z (its gradient runs over them)
@@ -1479,7 +1483,8 @@ impl Gpu {
         let skip_layer = if technique == c"Parts" { *self.prop_layer.lock().unwrap() } else { None };
         for (i, mesh) in self.meshes.iter().enumerate() {
             let m = &self.materials[mesh.material];
-            let shows = fade.get(mesh.layer).copied().unwrap_or(1.0);
+            let part = part_fade.iter().filter(|(k, _)| *k == (mesh.layer, mesh.local_material)).map(|(_, v)| *v).fold(1.0, f32::min);
+            let shows = fade.get(mesh.layer).copied().unwrap_or(1.0) * part;
             if !wanted(m) || shows <= 0.0 || Some(mesh.layer) == skip_layer {
                 continue;
             }

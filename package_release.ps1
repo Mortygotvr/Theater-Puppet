@@ -25,7 +25,7 @@ Copy-Item -LiteralPath $dll "$stage\bin\64bit\theater-puppet.dll"
 
 # Only what git tracks (and, of the controller, only the model)
 $pairs = @(
-    @("styles", "styles", "*.rhai"), @("filters", "filters", "*.rhai"), @("mediapipe", "mediapipe", "*.py"),
+    @("styles", "styles", "*.rhai"), @("filters", "filters", "*.rhai"), @("avatar-scripts", "avatar-scripts", "*.rhai"), @("mediapipe", "mediapipe", "*.py"),
     @("theater-scripts", "theater-scripts", "*.rhai"), @("controller", "controller", "*.glb"), @("control-panel", "control-panel", "*.tcp")
 )
 foreach ($pair in $pairs) {

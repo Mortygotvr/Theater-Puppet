@@ -415,6 +415,8 @@ struct Registry {
     seen: HashMap<PathBuf, SystemTime>,
     last_scan: Option<Instant>,
     version: u64,
+    /// Each file that doesn't load, and why (shaders.rs shows them)
+    errors: HashMap<PathBuf, String>,
 }
 
 static REGISTRY: std::sync::LazyLock<Mutex<Registry>> = std::sync::LazyLock::new(|| Mutex::new(Registry::default()));
@@ -480,11 +482,13 @@ fn scan(reg: &mut Registry) {
         match compile(path, reg.version) {
             Ok(s) => {
                 crate::log(&format!("[Puppet] 🎨 Style \"{}\" ({}) from {}", s.name, s.id, path.display()));
+                reg.errors.remove(path);
                 styles.push(Arc::new(s));
             }
             // A broken edit keeps the last good version running
             Err(e) => {
                 crate::log(&format!("[Puppet] ⚠️ Style {}: {e}", path.display()));
+                reg.errors.insert(path.clone(), e);
                 if let Some(old) = reg.styles.iter().find(|s| &s.path == path) {
                     styles.push(old.clone());
                 }
@@ -496,7 +500,21 @@ fn scan(reg: &mut Registry) {
     styles.retain(|s| ids.insert(s.id.clone()));
     styles.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     reg.styles = styles;
+    reg.errors.retain(|p, _| files.iter().any(|(f, _)| f == p));
     reg.seen = files.into_iter().collect();
+}
+
+/// Each style file that doesn't load, and why
+pub fn errors() -> Vec<(PathBuf, String)> {
+    let _ = all();
+    REGISTRY.lock().unwrap().errors.iter().map(|(p, e)| (p.clone(), e.clone())).collect()
+}
+
+/// Every style file read again at the next look (a source rebuilds its shader)
+pub fn rescan() {
+    let mut reg = REGISTRY.lock().unwrap();
+    reg.seen.clear();
+    reg.last_scan = None;
 }
 
 #[cfg(test)]

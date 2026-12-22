@@ -257,6 +257,15 @@ pub struct Rig {
     next_blink: f32,
     pub points: Vec<Vec<[f32; 4]>>,
     pub normals: Vec<Vec<[f32; 4]>>,
+    /// The avatar's script (avatar_script.rs: the source's "Avatar script")
+    pub script: Option<Arc<std::sync::Mutex<crate::avatar_script::Script>>>,
+    /// What its script shows this frame: tiles, parts, GLBs (the source draws it)
+    pub look: crate::avatar_script::Look,
+    /// Its script's held drawing: drawings a second (0: every frame), the
+    /// seconds since the last one, and the time the followers haven't had
+    hold_fps: f32,
+    hold_since: f32,
+    held_dt: f32,
     /// New vertices since the GPU last took them
     pub dirty: bool,
 }
@@ -358,6 +367,11 @@ impl Rig {
             chest_last: None,
             thumb_lift: 0.0,
             next_blink: 2.0,
+            script: None,
+            look: Default::default(),
+            hold_fps: 0.0,
+            hold_since: 0.0,
+            held_dt: 0.0,
             points,
             normals,
             dirty: false,
@@ -585,6 +599,7 @@ impl Rig {
             self.pose.update_world(&model);
         }
         self.shapes(&targets, idle);
+        self.run_script(dt, turn, bones.head);
 
         let pose = &mut self.pose;
         if motion.springs {
@@ -597,11 +612,26 @@ impl Rig {
         } else {
             self.settled = false;
         }
-        pose::skin(&model, pose, &self.morph, &mut self.points, &mut self.normals);
-        self.dirty = true;
-        for (i, f) in self.followers.iter_mut().enumerate() {
-            let how = self.follow.get(i).cloned().unwrap_or_default();
-            f.follow(&model, &self.rest, &self.pose, &self.morph, &self.face, dt, &motion, &self.overrides, i + 1, &how);
+        // Held (the script's hold): the drawing changes only so often, the
+        // movement under it goes on
+        self.held_dt += dt;
+        let draw = self.hold_fps <= 0.0 || {
+            self.hold_since += dt;
+            let every = 1.0 / self.hold_fps;
+            let due = self.hold_since >= every;
+            if due {
+                self.hold_since = (self.hold_since - every).min(every);
+            }
+            due
+        };
+        if draw {
+            let dt = std::mem::take(&mut self.held_dt).min(0.1);
+            pose::skin(&model, pose, &self.morph, &mut self.points, &mut self.normals);
+            self.dirty = true;
+            for (i, f) in self.followers.iter_mut().enumerate() {
+                let how = self.follow.get(i).cloned().unwrap_or_default();
+                f.follow(&model, &self.rest, &self.pose, &self.morph, &self.face, dt, &motion, &self.overrides, i + 1, &how);
+            }
         }
         if let Some(prop) = self.prop.as_mut().filter(|p| p.weight > 0.0) {
             prop.pose_parts(&self.pad.unwrap_or_default());
@@ -745,6 +775,78 @@ impl Rig {
             out.right_fingers = Some(mix_hand(Hand::default(), rf, w));
         }
         out
+    }
+
+    /// The avatar's script (avatar_script.rs), over what's tracked: the shape
+    /// keys it sets, the bones it turns (the springs come after)
+    fn run_script(&mut self, dt: f32, turn: Quat, head: Option<usize>) {
+        let Some(script) = self.script.clone() else {
+            self.look = Default::default();
+            self.hold_fps = 0.0;
+            return;
+        };
+        let model = self.model.clone();
+        let angles = head.map(|h| crate::avatar_script::head_angles(self.pose.world_rotation(h), self.rest.world_rotation(h), turn)).unwrap_or([0.0; 3]);
+        let frame = crate::avatar_script::Frame {
+            head: angles,
+            time: self.time,
+            dt,
+            mic: crate::lipsync::mouth().map(|m| m.open).unwrap_or(0.0),
+            tracked: self.face.arkit.to_vec(),
+            face: self.face.arkit.iter().any(|v| *v != 0.0),
+            positions: (0..model.nodes.len()).map(|i| self.pose.position(i)).collect(),
+            morph: self.morph.clone(),
+            ..Default::default()
+        };
+        // Its GLBs, the avatar first: what they have is read again when they change
+        let models: Vec<Arc<Model>> = std::iter::once(model.clone()).chain(self.followers.iter().map(|f| f.model.clone())).collect();
+        let key = models.iter().fold(17usize, |k, m| k.wrapping_mul(31).wrapping_add(Arc::as_ptr(m) as usize));
+        let rest = &self.rest;
+        let names = || crate::avatar_script::Names {
+            shapes: model.morph_names.clone(),
+            bones: model.nodes.iter().map(|n| n.name.clone()).collect(),
+            rest: (0..model.nodes.len()).map(|i| rest.position(i)).collect(),
+            tiles: models.iter().flat_map(|m| m.tiles.iter().map(|t| t.name.clone())).collect(),
+            parts: models.iter().flat_map(|m| m.materials.iter().map(|x| x.name.clone()).chain(std::iter::once(m.name.clone()))).collect(),
+        };
+        let Some(out) = script.lock().unwrap().run(key, names, frame) else {
+            self.look = Default::default();
+            self.hold_fps = 0.0;
+            return;
+        };
+        for (name, v) in &out.set_shapes {
+            if let Some(i) = model.morph(name) {
+                self.morph[i] = v.clamp(0.0, 1.0);
+            }
+        }
+        // Slides (the avatar's space, turned with the body), turns, sizes
+        let mut moved = false;
+        for (bone, v) in &out.moves {
+            if let Some(n) = model.node(bone) {
+                let parent = model.nodes[n].parent.map(|p| self.pose.world[p]).unwrap_or(glam::Mat4::IDENTITY);
+                self.pose.translation[n] += parent.inverse().transform_vector3(turn * *v);
+                self.pose.update_world(&model);
+                moved = true;
+            }
+        }
+        for (bone, t) in &out.turns {
+            if let Some(n) = model.node(bone) {
+                self.pose.rotate_in_world(&model, n, turn * crate::avatar_script::turn_of(*t) * turn.inverse());
+                self.pose.update_world(&model);
+            }
+        }
+        for (bone, s) in &out.scales {
+            if let Some(n) = model.node(bone) {
+                self.pose.scale[n] *= s.max(Vec3::splat(0.0));
+                moved = true;
+            }
+        }
+        if moved {
+            self.pose.update_world(&model);
+        }
+        let refs: Vec<&Model> = models.iter().map(|m| &**m).collect();
+        self.look = crate::avatar_script::look(&refs, &out);
+        self.hold_fps = out.hold;
     }
 
     /// The face's shape keys: tracked, or a blink now and then
