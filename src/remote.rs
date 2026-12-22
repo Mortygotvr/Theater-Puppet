@@ -831,6 +831,7 @@ fn ask(args: &Value, source: Ptr, remote: &Shared, shown: &mut Option<Vec<bool>>
             // Over this long (red, green and blue gliding)
             let fade = args.get("fade").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 30.0) as f32;
             r.color_fx.fade_next(fade);
+            stop_colour_effects(&mut *r, fade);
             let mut set = Vec::new();
             // "random" on several slots: each its own hue (golden-ratio steps round the wheel)
             let base = parse_color("random").map_or(0.0, |c| c[0] * 0.37 + c[1] * 0.11 + c[2] * 0.53);
@@ -871,6 +872,7 @@ fn ask(args: &Value, source: Ptr, remote: &Shared, shown: &mut Option<Vec<bool>>
             let color = text("color");
             let fade = args.get("fade").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 30.0) as f32;
             r.color_fx.fade_next(fade);
+            stop_colour_effects(&mut *r, fade);
             let rgb = if color.eq_ignore_ascii_case("reset") { None } else { Some(parse_color(&color).ok_or_else(|| format!("colour \"{color}\": #rrggbb, a name (red, pink…), random or reset"))?) };
             let before = r.color_over.get(&slot).copied().map_or_else(|| "reset".to_string(), |c| format!("#{:02x}{:02x}{:02x}", (c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8));
             *undo = Some((format!("color {slot}"), Undo::Args(json!({ "action": "color", "slot": slot, "color": before, "fade": fade }))));
@@ -883,6 +885,15 @@ fn ask(args: &Value, source: Ptr, remote: &Shared, shown: &mut Option<Vec<bool>>
         other => return Err(format!("no action \"{other}\"")),
     }
     Ok(())
+}
+
+/// A slot given a colour: the rainbow and the gradient, painted over the
+/// slots' colours, go (over the colour's fade), or the new colour would stay
+/// hidden under them; their timers go with them
+fn stop_colour_effects(r: &mut Remote, fade: f32) {
+    r.color_fx.set_rainbow(None, Some(fade));
+    r.color_fx.set_gradient(None, Some(fade));
+    r.timers.retain(|t| !(t.target == "rainbow" || t.target == "gradient"));
 }
 
 pub fn answer(args: &str) -> String {
@@ -1327,6 +1338,23 @@ mod tests {
         step(0.3);
         assert!(step(0.3).is_empty(), "still coloured after Back to normal");
         assert!(remote.lock().unwrap().timers.is_empty(), "a colour timer is left");
+    }
+
+    #[test]
+    fn a_slot_colour_stops_the_rainbow_and_gradient() {
+        let slots = [(1u32, [1.0, 0.0, 0.0])];
+        for cmd in [json!({ "action": "color", "slot": 1, "color": "blue", "fade": 0.5 }), json!({ "action": "color", "colors": { "1": "blue" }, "fade": 0.5 })] {
+            let remote: Shared = Arc::new(Mutex::new(Remote::default()));
+            let start = Instant::now();
+            apply_at(&json!({ "action": "color", "rainbow": { "speed": 0.25 }, "timer": 60 }), std::ptr::null_mut(), &remote, start).unwrap();
+            apply_at(&json!({ "action": "color", "gradient": { "top": "pink", "bottom": "blue" }, "timer": 60 }), std::ptr::null_mut(), &remote, start).unwrap();
+            let step = |dt: f32| remote.lock().unwrap().color_fx.step(dt, &std::collections::HashMap::new(), &slots);
+            step(0.5);
+            apply_at(&cmd, std::ptr::null_mut(), &remote, start).unwrap();
+            let r = remote.lock().unwrap();
+            assert!(r.color_fx.rainbow().is_none(), "{cmd}: rainbow still on");
+            assert!(!r.timers.iter().any(|t| t.target == "rainbow" || t.target == "gradient"), "{cmd}: an effect timer is left");
+        }
     }
 
     /// A redeem's colours go over the properties' (never into them); its
