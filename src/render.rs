@@ -755,6 +755,9 @@ pub struct Gpu {
     /// Colour slots given a colour (sRGB, 0–1), by slot: their materials
     /// show it in place of their own (every layer's)
     pub colors: std::sync::Mutex<std::collections::HashMap<u32, crate::colorfx::Look>>,
+    /// The Puppet Characters drawn in it (drawn as prefabs, by their id): each
+    /// one's own colour slots, in place of the Puppet's
+    pub own_colors: std::sync::Mutex<std::collections::HashMap<u64, std::collections::HashMap<u32, crate::colorfx::Look>>>,
     /// The colliders to show this frame (their ends, and how thick at each): empty, none
     pub capsules: std::sync::Mutex<Vec<(Vec3, Vec3, f32, f32)>>,
     /// How much of each layer shows (0 not drawn, below 1 dissolving; missing: 1)
@@ -985,6 +988,7 @@ impl Gpu {
             main_materials: materials.len(),
             main_textures: textures.len(),
             colors: Default::default(),
+            own_colors: Default::default(),
             capsules: Default::default(),
             fade: Default::default(),
             part_fade: Default::default(),
@@ -1735,11 +1739,14 @@ impl Gpu {
         if technique == c"Parts" {
             return;
         }
-        for (_, key, meshes, shows) in &self.prefabs.shown {
+        let own_colors = self.own_colors.lock().unwrap().clone();
+        for (id, key, meshes, shows) in &self.prefabs.shown {
             let Some((textures, materials)) = self.prefabs.looks.get(key) else { continue };
             if *shows <= 0.0 {
                 continue;
             }
+            // A Puppet Character's own colours, a prefab the Puppet's
+            let colors = own_colors.get(id).unwrap_or(&colors);
             for mesh in meshes {
                 let Some(m) = materials.get(mesh.material) else { continue };
                 if !wanted(m) {
