@@ -716,7 +716,13 @@ fn update(a) {
                 assert_eq!(s.status(), "", "{} frame {i}", path.display());
             }
             let out = last.unwrap();
-            assert!(out.set_shapes.iter().any(|(n, v)| n == "headTurnLeft" && (*v - 0.5).abs() < 1e-4), "{}", path.display());
+            if std::fs::read_to_string(&path).unwrap_or_default().contains("headTurnLeft") {
+                assert!(out.set_shapes.iter().any(|(n, v)| n == "headTurnLeft" && (*v - 0.5).abs() < 1e-4), "{}", path.display());
+            }
+            if path.file_stem().is_some_and(|n| n == "looney_3d") {
+                assert!(out.scales.iter().any(|(b, s)| b == "Head" && s.y > 1.0 && s.x < 1.0), "the open mouth stretches the head, keeping its volume");
+                assert!(out.turns.iter().any(|(b, _)| b == "Head"), "the head's overshoot");
+            }
             if path.file_stem().is_some_and(|n| n == "cartoon_2d") {
                 assert!(out.moves.iter().any(|(b, v)| b == "Hips" && v.y > 0.0), "talking hops");
                 assert!(out.shows.iter().any(|(p, v)| p == "blush" && *v > 0.9), "smiling blushes");
