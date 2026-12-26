@@ -38,6 +38,105 @@ fn create_effect(code: &str, name: &std::ffi::CStr) -> Result<Ptr, String> {
 
 const INK: &str = include_str!("ink.effect");
 
+/// Anti-aliasing after drawing: FXAA (edges found in the picture and blurred
+/// along) or TAA (the camera moved under a pixel each frame, the frames
+/// averaged); supersampling (`aa` in draw) goes with either
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AntiAlias {
+    #[default]
+    Off,
+    Fxaa,
+    Taa,
+}
+
+/// FXAA, on the premultiplied picture (alpha counts in the edges: the
+/// avatar's outline against nothing is most of what needs smoothing)
+const FXAA: &str = r#"
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform float2 texel;
+sampler_state lin { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+struct VertData { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+VertData VSDefault(VertData v) { VertData o; o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj); o.uv = v.uv; return o; }
+float L(float4 c) { return dot(c.rgb, float3(0.299, 0.587, 0.114)) * 0.7 + c.a * 0.3; }
+float4 PSFxaa(VertData v) : TARGET
+{
+	float2 uv = v.uv;
+	float4 m = image.Sample(lin, uv);
+	float lNW = L(image.Sample(lin, uv + float2(-1.0, -1.0) * texel));
+	float lNE = L(image.Sample(lin, uv + float2( 1.0, -1.0) * texel));
+	float lSW = L(image.Sample(lin, uv + float2(-1.0,  1.0) * texel));
+	float lSE = L(image.Sample(lin, uv + float2( 1.0,  1.0) * texel));
+	float lM = L(m);
+	float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+	float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+	if (lMax - lMin < max(0.0312, lMax * 0.125))
+		return m;
+	float2 dir = float2(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));
+	float reduce = max((lNW + lNE + lSW + lSE) * (0.25 / 8.0), 1.0 / 128.0);
+	float k = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+	dir = clamp(dir * k, -8.0, 8.0) * texel;
+	float4 a = 0.5 * (image.Sample(lin, uv + dir * (1.0 / 3.0 - 0.5)) + image.Sample(lin, uv + dir * (2.0 / 3.0 - 0.5)));
+	float4 b = a * 0.5 + 0.25 * (image.Sample(lin, uv - dir * 0.5) + image.Sample(lin, uv + dir * 0.5));
+	float lB = L(b);
+	return (lB < lMin || lB > lMax) ? a : b;
+}
+technique Draw { pass { vertex_shader = VSDefault(v); pixel_shader = PSFxaa(v); } }
+"#;
+
+/// TAA's resolve: this frame, and the frames before (history) kept within
+/// this frame's neighbourhood (what moved doesn't leave a trail)
+const TAA: &str = r#"
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d history;
+uniform float2 texel;
+uniform float blend;
+sampler_state pt { Filter = Point; AddressU = Clamp; AddressV = Clamp; };
+sampler_state lin { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+struct VertData { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+VertData VSDefault(VertData v) { VertData o; o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj); o.uv = v.uv; return o; }
+float4 PSTaa(VertData v) : TARGET
+{
+	float2 uv = v.uv;
+	float4 c = image.Sample(pt, uv);
+	float4 s1 = image.Sample(pt, uv + float2(-1.0, -1.0) * texel);
+	float4 s2 = image.Sample(pt, uv + float2( 0.0, -1.0) * texel);
+	float4 s3 = image.Sample(pt, uv + float2( 1.0, -1.0) * texel);
+	float4 s4 = image.Sample(pt, uv + float2(-1.0,  0.0) * texel);
+	float4 s5 = image.Sample(pt, uv + float2( 1.0,  0.0) * texel);
+	float4 s6 = image.Sample(pt, uv + float2(-1.0,  1.0) * texel);
+	float4 s7 = image.Sample(pt, uv + float2( 0.0,  1.0) * texel);
+	float4 s8 = image.Sample(pt, uv + float2( 1.0,  1.0) * texel);
+	float4 lo = min(c, min(min(min(s1, s2), min(s3, s4)), min(min(s5, s6), min(s7, s8))));
+	float4 hi = max(c, max(max(max(s1, s2), max(s3, s4)), max(max(s5, s6), max(s7, s8))));
+	float4 h = clamp(history.Sample(pt, uv), lo, hi);
+	return lerp(h, c, blend);
+}
+technique Draw { pass { vertex_shader = VSDefault(v); pixel_shader = PSTaa(v); } }
+"#;
+
+/// TAA's state between frames: which history texture holds the last
+/// result, the jitter's step, the size it was made at (another size starts over)
+#[derive(Default)]
+struct TaaState {
+    last: usize,
+    step: u32,
+    size: (u32, u32),
+    valid: bool,
+}
+
+/// The Halton sequence (base `b`), its `i`th number (0–1): the jitter's places
+fn halton(mut i: u32, b: u32) -> f32 {
+    let (mut f, mut r) = (1.0, 0.0);
+    while i > 0 {
+        f /= b as f32;
+        r += f * (i % b) as f32;
+        i /= b;
+    }
+    r
+}
+
 /// Straight alpha from premultiplied: what a filter takes (OBS gives Theater
 /// Scene's filters their source that way)
 const UNPREMULTIPLY: &str = r#"
@@ -664,6 +763,15 @@ pub struct Gpu {
     pub part_fade: std::sync::Mutex<Vec<((usize, usize), f32)>>,
     /// Where a reflection source is drawn (render_source)
     env_rt: Ptr,
+    /// Anti-aliasing at 4x: the picture halved once on its way down
+    down: Ptr,
+    /// FXAA's shader and its output
+    fxaa: Ptr,
+    fxaa_rt: Ptr,
+    /// TAA's shader, its two history textures (written in turn), its state
+    taa: Ptr,
+    taa_rt: [Ptr; 2],
+    taa_state: std::sync::Mutex<TaaState>,
     /// The controller's layer (controller.rs): left out of the parts map
     pub prop_layer: std::sync::Mutex<Option<usize>>,
     /// Each mesh's texture placement now (set_uvs), and its crossfade
@@ -849,6 +957,17 @@ impl Gpu {
         let parts_rt = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_Z24_S8) };
         let depth_rt = unsafe { (api.gs_texrender_create)(obs::GS_R32F, obs::GS_Z24_S8) };
         let env_rt = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
+        let down = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
+        let fxaa_rt = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
+        let taa_rt = unsafe { [(api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE), (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE)] };
+        let fxaa = create_effect(FXAA, c"fxaa.effect").unwrap_or_else(|e| {
+            crate::log(&format!("[Puppet] ⚠️ FXAA's shader: {e}"));
+            std::ptr::null_mut()
+        });
+        let taa = create_effect(TAA, c"taa.effect").unwrap_or_else(|e| {
+            crate::log(&format!("[Puppet] ⚠️ TAA's shader: {e}"));
+            std::ptr::null_mut()
+        });
         let chain = unsafe { [(api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE), (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE)] };
         let unpremultiply = create_effect(UNPREMULTIPLY, c"unpremultiply.effect").unwrap_or_else(|e| {
             crate::log(&format!("[Puppet] ⚠️ The filters' straight-alpha step: {e}"));
@@ -883,6 +1002,12 @@ impl Gpu {
             unpremultiply,
             parts_rt,
             env_rt,
+            down,
+            fxaa,
+            fxaa_rt,
+            taa,
+            taa_rt,
+            taa_state: Default::default(),
             parts_stage: Default::default(),
             depth_rt,
             main_bounds: (model.min, model.max),
@@ -898,11 +1023,33 @@ impl Gpu {
         camera(self.min, self.max, width, height, view)
     }
 
-    /// Draws the avatar into the current target, `width` x `height`, with
-    /// `shader` and the style's `frame`.
-    pub fn draw(&self, width: u32, height: u32, view: View, shader: &Shader, frame: &Frame, filters: &[FilterPass], reflection: Option<Reflection>) {
+    /// Draws the avatar into the current target, `out_w` x `out_h`, with
+    /// `shader` and the style's `frame`. Anti-aliasing `aa` (1, 2 or 4): the
+    /// picture drawn that many times wider and higher, then scaled down.
+    pub fn draw(&self, out_w: u32, out_h: u32, aa: u32, method: AntiAlias, view: View, shader: &Shader, frame: &Frame, filters: &[FilterPass], reflection: Option<Reflection>) {
         let api = obs::api();
-        let cam = self.camera(width, height, view);
+        // (Direct3D 11's textures go up to 16384 a side)
+        let aa = match aa {
+            4 if out_w.max(out_h) * 4 <= 16384 => 4,
+            2 | 4 if out_w.max(out_h) * 2 <= 16384 => 2,
+            _ => 1,
+        };
+        let (width, height) = (out_w * aa, out_h * aa);
+        let mut cam = self.camera(width, height, view);
+        // TAA: the picture moved under its pixels by under a pixel, a new place each frame
+        let taa = method == AntiAlias::Taa && !self.taa.is_null() && !self.taa_rt.iter().any(|t| t.is_null());
+        if taa {
+            let mut st = self.taa_state.lock().unwrap();
+            if st.size != (width, height) {
+                *st = TaaState { size: (width, height), ..Default::default() };
+            }
+            st.step = st.step.wrapping_add(1);
+            let i = st.step % 8 + 1;
+            let (dx, dy) = ((halton(i, 2) - 0.5) * 2.0 / width as f32, (halton(i, 3) - 0.5) * 2.0 / height as f32);
+            cam.mvp = Mat4::from_translation(Vec3::new(dx, dy, 0.0)) * cam.mvp;
+        } else {
+            self.taa_state.lock().unwrap().valid = false;
+        }
         unsafe {
             (api.gs_texrender_reset)(self.target);
             if (api.gs_texrender_begin)(self.target, width, height) {
@@ -991,8 +1138,29 @@ impl Gpu {
                 None
             };
             if let (true, Some(g)) = (frame.lines.width > 0.0, gbuf) {
-                if let Some(inked) = self.ink(texture, g, width, height, frame) {
+                if let Some(inked) = self.ink(texture, g, width, height, aa as f32, frame) {
                     texture = inked;
+                }
+            }
+            // Anti-aliasing on the picture (before the filters: they get it smooth)
+            if taa {
+                let mut st = self.taa_state.lock().unwrap();
+                let next = 1 - st.last;
+                let history = if st.valid { (api.gs_texrender_get_texture)(self.taa_rt[st.last]) } else { std::ptr::null_mut() };
+                let blend = if history.is_null() { 1.0 } else { 0.1 };
+                let effect = self.taa;
+                let input = texture;
+                if let Some(t) = self.post(effect, self.taa_rt[next], input, width, height, || {
+                    (api.gs_effect_set_texture)(param(effect, "history"), if history.is_null() { input } else { history });
+                    (api.gs_effect_set_float)(param(effect, "blend"), blend);
+                }) {
+                    texture = t;
+                    st.last = next;
+                    st.valid = true;
+                }
+            } else if method == AntiAlias::Fxaa && !self.fxaa.is_null() && !self.fxaa_rt.is_null() {
+                if let Some(t) = self.post(self.fxaa, self.fxaa_rt, texture, width, height, || {}) {
+                    texture = t;
                 }
             }
             // The filters, on the whole picture in turn. Each gets it straight
@@ -1017,6 +1185,27 @@ impl Gpu {
                 crate::snapshot::save(texture, width, height);
             }
             let effect = (api.obs_get_base_effect)(obs::OBS_EFFECT_DEFAULT);
+            // 4x: halved first (each step down by 2 is a straight average of
+            // 2x2 pixels, the bilinear sample landing between them)
+            if aa == 4 && !self.down.is_null() {
+                (api.gs_texrender_reset)(self.down);
+                if (api.gs_texrender_begin)(self.down, out_w * 2, out_h * 2) {
+                    (api.gs_clear)(obs::GS_CLEAR_COLOR, &[0.0; 4], 1.0, 0);
+                    (api.gs_ortho)(0.0, (out_w * 2) as f32, 0.0, (out_h * 2) as f32, -100.0, 100.0);
+                    (api.gs_blend_state_push)();
+                    (api.gs_enable_blending)(false);
+                    (api.gs_effect_set_texture)(param(effect, "image"), texture);
+                    while (api.gs_effect_loop)(effect, c"Draw".as_ptr()) {
+                        (api.gs_draw_sprite)(texture, 0, out_w * 2, out_h * 2);
+                    }
+                    (api.gs_blend_state_pop)();
+                    (api.gs_texrender_end)(self.down);
+                    let t = (api.gs_texrender_get_texture)(self.down);
+                    if !t.is_null() {
+                        texture = t;
+                    }
+                }
+            }
             (api.gs_blend_state_push)();
             (api.gs_enable_blending)(true);
             if premultiplied {
@@ -1026,7 +1215,7 @@ impl Gpu {
             }
             (api.gs_effect_set_texture)(param(effect, "image"), texture);
             while (api.gs_effect_loop)(effect, c"Draw".as_ptr()) {
-                (api.gs_draw_sprite)(texture, 0, width, height);
+                (api.gs_draw_sprite)(texture, 0, out_w, out_h);
             }
             (api.gs_blend_state_pop)();
         }
@@ -1263,6 +1452,32 @@ impl Gpu {
         out
     }
 
+    /// `input` through `effect` (image, texel, technique Draw; `set` gives the
+    /// rest) into `target`, `width` x `height`. Its texture, or None.
+    unsafe fn post(&self, effect: Ptr, target: Ptr, input: Ptr, width: u32, height: u32, set: impl FnOnce()) -> Option<Ptr> {
+        let api = obs::api();
+        unsafe {
+            (api.gs_texrender_reset)(target);
+            if !(api.gs_texrender_begin)(target, width, height) {
+                return None;
+            }
+            (api.gs_clear)(obs::GS_CLEAR_COLOR, &[0.0; 4], 1.0, 0);
+            (api.gs_ortho)(0.0, width as f32, 0.0, height as f32, -100.0, 100.0);
+            (api.gs_blend_state_push)();
+            (api.gs_enable_blending)(false);
+            (api.gs_effect_set_texture)(param(effect, "image"), input);
+            (api.gs_effect_set_vec2)(param(effect, "texel"), &[1.0 / width as f32, 1.0 / height as f32]);
+            set();
+            while (api.gs_effect_loop)(effect, c"Draw".as_ptr()) {
+                (api.gs_draw_sprite)(input, 0, width, height);
+            }
+            (api.gs_blend_state_pop)();
+            (api.gs_texrender_end)(target);
+            let out = (api.gs_texrender_get_texture)(target);
+            (!out.is_null()).then_some(out)
+        }
+    }
+
     /// Draws `input` through `effect` (a whole-picture effect: ViewProj,
     /// image, technique Draw) into chain texture `which`, with `values` (every
     /// other number value 0) and `gbuf` when it asks. Its texture, or None.
@@ -1403,7 +1618,8 @@ impl Gpu {
     /// Ink lines over `picture`: where the avatar's normals and distances
     /// (`gbuf`) change sharply (ink.effect), into `inked`. Its texture, or
     /// None when it couldn't draw.
-    unsafe fn ink(&self, picture: Ptr, gbuf: Ptr, width: u32, height: u32, frame: &Frame) -> Option<Ptr> {
+    /// `scale`: the anti-aliasing's (the lines as wide on the picture shown).
+    unsafe fn ink(&self, picture: Ptr, gbuf: Ptr, width: u32, height: u32, scale: f32, frame: &Frame) -> Option<Ptr> {
         let api = obs::api();
         let ink = self.ink.as_ref()?;
         let values = FrameValues { mvp: [0.0; 16], view: [0.0; 16], light: [0.0; 4], light_color: [1.0; 4], eye: [0.0; 4], time: seconds(), frame, reflection: None };
@@ -1421,7 +1637,7 @@ impl Gpu {
             (api.gs_effect_set_texture)(p("image"), picture);
             (api.gs_effect_set_texture)(p("gbuf"), gbuf);
             (api.gs_effect_set_vec2)(p("texel"), &[1.0 / width as f32, 1.0 / height as f32]);
-            (api.gs_effect_set_float)(p("width_px"), l.width);
+            (api.gs_effect_set_float)(p("width_px"), l.width * scale);
             (api.gs_effect_set_vec4)(p("ink_color"), &l.color);
             (api.gs_effect_set_float)(p("depth_sens"), l.depth.max(0.0001));
             (api.gs_effect_set_float)(p("normal_sens"), l.normal.max(0.0001));
@@ -1616,6 +1832,13 @@ impl Gpu {
                 (api.gs_texrender_destroy)(self.depth_rt);
             }
             (api.gs_texrender_destroy)(self.env_rt);
+            for t in [self.down, self.fxaa_rt, self.taa_rt[0], self.taa_rt[1]] {
+                if !t.is_null() {
+                    (api.gs_texrender_destroy)(t);
+                }
+            }
+            destroy_effect(self.fxaa);
+            destroy_effect(self.taa);
             if let Some((surface, _, _)) = self.parts_stage.into_inner().ok().and_then(|s| s.surface) {
                 (api.gs_stagesurface_destroy)(surface);
             }
@@ -1629,6 +1852,13 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_jitter_spreads_over_the_pixel() {
+        let points: Vec<(f32, f32)> = (1..=8).map(|i| (halton(i, 2), halton(i, 3))).collect();
+        assert!(points.iter().all(|&(x, y)| (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)));
+        assert!((halton(1, 2) - 0.5).abs() < 1e-6 && (halton(2, 3) - 2.0 / 3.0).abs() < 1e-6);
+    }
 
     #[test]
     fn the_lights_defaults_are_the_light_puppet_always_had() {

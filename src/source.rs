@@ -82,6 +82,10 @@ fn extra_count(settings: Ptr) -> usize {
 }
 const S_WIDTH: &CStr = c"width";
 const S_HEIGHT: &CStr = c"height";
+/// Supersampling: "1" (off), "2" or "4" (the picture drawn that much bigger, then scaled down)
+const S_AA: &CStr = c"supersampling";
+/// Anti-aliasing on the picture: "off", "fxaa" or "taa"
+const S_AA_METHOD: &CStr = c"antialiasing";
 /// The source the canvas's size (OBS's Base resolution); off: width and height
 const S_CANVAS: &CStr = c"canvas_size";
 
@@ -345,6 +349,10 @@ struct Running {
 struct Puppet {
     width: AtomicU32,
     height: AtomicU32,
+    /// Supersampling: 1 (off), 2 or 4
+    aa: AtomicU32,
+    /// FXAA, TAA or none
+    aa_method: Mutex<crate::render::AntiAlias>,
     view: Mutex<View>,
     file: Mutex<String>,
     /// The animation folder, and its files as last loaded (with their times)
@@ -471,6 +479,8 @@ unsafe extern "C" fn get_defaults(settings: Ptr) {
         }
         (api.obs_data_set_default_int)(settings, S_WIDTH.as_ptr(), 1080);
         (api.obs_data_set_default_int)(settings, S_HEIGHT.as_ptr(), 1080);
+        (api.obs_data_set_default_string)(settings, S_AA.as_ptr(), c"1".as_ptr());
+        (api.obs_data_set_default_string)(settings, S_AA_METHOD.as_ptr(), c"off".as_ptr());
         (api.obs_data_set_default_double)(settings, S_ZOOM.as_ptr(), 1.0);
         for (key, .., first) in REFLECTION_DRAWN {
             (api.obs_data_set_default_double)(settings, key.as_ptr(), first);
@@ -806,6 +816,14 @@ unsafe extern "C" fn get_properties(data: Ptr) -> Ptr {
         (api.obs_properties_add_bool)(camera, S_CANVAS.as_ptr(), c"Canvas size (as OBS's canvas; off: the width and height below)".as_ptr());
         (api.obs_properties_add_int)(camera, S_WIDTH.as_ptr(), c"Width".as_ptr(), 16, 8192, 1);
         (api.obs_properties_add_int)(camera, S_HEIGHT.as_ptr(), c"Height".as_ptr(), 16, 8192, 1);
+        let method = (api.obs_properties_add_list)(camera, S_AA_METHOD.as_ptr(), c"Anti-aliasing (smooth edges)".as_ptr(), obs::OBS_COMBO_TYPE_LIST, obs::OBS_COMBO_FORMAT_STRING);
+        (api.obs_property_list_add_string)(method, c"Off".as_ptr(), c"off".as_ptr());
+        (api.obs_property_list_add_string)(method, c"FXAA (edges softened: light)".as_ptr(), c"fxaa".as_ptr());
+        (api.obs_property_list_add_string)(method, c"TAA (frames averaged: smoothest when still)".as_ptr(), c"taa".as_ptr());
+        let aa = (api.obs_properties_add_list)(camera, S_AA.as_ptr(), c"Supersampling (with or without the above)".as_ptr(), obs::OBS_COMBO_TYPE_LIST, obs::OBS_COMBO_FORMAT_STRING);
+        (api.obs_property_list_add_string)(aa, c"Off".as_ptr(), c"1".as_ptr());
+        (api.obs_property_list_add_string)(aa, c"2x (drawn 2x bigger, scaled down)".as_ptr(), c"2".as_ptr());
+        (api.obs_property_list_add_string)(aa, c"4x (drawn 4x bigger: heavy on the GPU)".as_ptr(), c"4".as_ptr());
         // (Far out: a big prop or scene beside the avatar fits)
         (api.obs_properties_add_float_slider)(camera, S_ZOOM.as_ptr(), c"Zoom".as_ptr(), 0.05, 50.0, 0.01);
         let projection = (api.obs_properties_add_list)(camera, S_PROJECTION.as_ptr(), c"Camera".as_ptr(), obs::OBS_COMBO_TYPE_LIST, obs::OBS_COMBO_FORMAT_STRING);
@@ -1121,6 +1139,8 @@ unsafe extern "C" fn create(settings: Ptr, source: Ptr) -> Ptr {
         capsules: Mutex::new(Vec::new()),
         width: AtomicU32::new(1080),
         height: AtomicU32::new(1080),
+        aa: AtomicU32::new(1),
+        aa_method: Mutex::new(crate::render::AntiAlias::Off),
         view: Mutex::new(View { zoom: 1.0, height: 0.0, yaw: 0.0, orbit: 0.0, orthographic: false, position: glam::Vec3::ZERO, light: View::LIGHT, light_color: [1.0; 3] }),
         file: Mutex::new(String::new()),
         anim_folder: Mutex::new(String::new()),
@@ -1219,6 +1239,17 @@ unsafe extern "C" fn update(data: Ptr, settings: Ptr) {
         };
         puppet.width.store(w.clamp(16, 8192), Ordering::Relaxed);
         puppet.height.store(h.clamp(16, 8192), Ordering::Relaxed);
+        let aa = match get_string(settings, S_AA).as_str() {
+            "2" => 2,
+            "4" => 4,
+            _ => 1,
+        };
+        puppet.aa.store(aa, Ordering::Relaxed);
+        *puppet.aa_method.lock().unwrap() = match get_string(settings, S_AA_METHOD).as_str() {
+            "fxaa" => crate::render::AntiAlias::Fxaa,
+            "taa" => crate::render::AntiAlias::Taa,
+            _ => crate::render::AntiAlias::Off,
+        };
         *puppet.view.lock().unwrap() = View {
             zoom: (api.obs_data_get_double)(settings, S_ZOOM.as_ptr()) as f32,
             height: (api.obs_data_get_double)(settings, S_CENTRE.as_ptr()) as f32,
@@ -2072,7 +2103,7 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
                 texture.map(|texture| crate::render::Reflection { texture, strength: r.strength, flat: r.flat, turn: r.turn.to_radians(), mode: r.mode as f32, drawn: r.drawn })
             })
             .flatten();
-        g.draw(width, height, view, s, &frame, &filters, reflection);
+        g.draw(width, height, puppet.aa.load(Ordering::Relaxed), *puppet.aa_method.lock().unwrap(), view, s, &frame, &filters, reflection);
         // Its points and depth, for Scene's 2D effects (points.rs)
         {
             let bones = puppet.bones.lock().unwrap().clone();
