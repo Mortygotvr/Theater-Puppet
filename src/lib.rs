@@ -10,6 +10,7 @@ pub mod colorfx;
 pub mod controller;
 pub mod dae;
 pub mod desk;
+pub mod discord;
 pub mod lipsync;
 pub mod filters;
 pub mod ik;
@@ -173,6 +174,8 @@ pub extern "C" fn obs_module_load() -> bool {
 pub extern "C" fn obs_module_unload() {
     // The microphone's source let go (its reference kept while listened to)
     lipsync::detach();
+    // Discord's connection closed (its thread ends)
+    discord::stop();
     log("[Puppet] 🛑 Theater Puppet unloaded");
 }
 

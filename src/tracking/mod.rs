@@ -505,6 +505,10 @@ pub fn start_changed(old: Option<&config::Config>, cfg: &config::Config) {
     if old.is_none_or(|o| o.microphone != cfg.microphone) {
         crate::lipsync::restart(&cfg.microphone);
     }
+    if old.is_none_or(|o| o.discord != cfg.discord) {
+        crate::discord::restart(&cfg.discord);
+        crate::lipsync::ensure();
+    }
 }
 
 #[cfg(test)]

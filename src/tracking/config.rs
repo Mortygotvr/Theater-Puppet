@@ -153,6 +153,8 @@ pub struct Config {
     pub network: super::network::Settings,
     /// The microphone: the mouth opens as you speak (lipsync.rs)
     pub microphone: crate::lipsync::MicSettings,
+    /// Discord voice: who in a call talks, each avatar set to one of them (discord.rs)
+    pub discord: crate::discord::DiscordSettings,
     /// A Python of your own that has mediapipe and opencv (only in the file;
     /// empty: Puppet's own, which it installs by itself the first time)
     pub python: String,
@@ -197,6 +199,7 @@ impl Default for Config {
             desk: Default::default(),
             network: Default::default(),
             microphone: Default::default(),
+            discord: Default::default(),
             assign: Assign::default(),
             mirror: false,
             head_strength: 1.0,

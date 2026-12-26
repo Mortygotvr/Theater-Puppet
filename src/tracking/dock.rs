@@ -224,6 +224,9 @@ pub fn answer(args: &str) -> String {
         "network_status": if c.network.enabled { super::network::status() } else { "off".to_string() },
         "network_addresses": super::network::addresses(),
         "microphone_status": crate::lipsync::status(),
+        "discord_status": crate::discord::status(),
+        "discord_sound_status": crate::lipsync::discord_status(),
+        "discord_people": crate::discord::people().into_iter().map(|(id, n)| json!([id, n])).collect::<Vec<_>>(),
         "done": done,
     });
     if args.get("lists").and_then(|v| v.as_bool()).unwrap_or(false) {

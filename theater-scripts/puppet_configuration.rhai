@@ -580,7 +580,45 @@ fn ui(ui) {
                     ui.end();
                 }
             }
-            ui.small("Every Theater Puppet hears it. (The older \"Puppet Lipsync\" audio filter still works; use one or the other.)");
+            ui.small("Every Theater Puppet hears it (each source's 🎤 Voice can pick another). (The older \"Puppet Lipsync\" audio filter still works; use one or the other.)");
+            // 💬 Discord: who in a call talks, each avatar set to one of them (its source's 🎤 Voice)
+            ui.separator();
+            ui.strong("💬 Discord voice");
+            let d = c.discord;
+            let don = ui.checkbox("On: avatars set to a person in a Discord call move as they talk", d.enabled);
+            if don != d.enabled { set_cfg(#{ discord: #{ enabled: don } }); }
+            ui.small(`Now: ${s.discord_status}`);
+            ui.row();
+            ui.label("Voice channel id(s)");
+            let shown = if "discord_channels" in this.edits { this.edits.discord_channels } else { d.channels };
+            let typed = ui.text_box(shown, "123456789012345678, …");
+            if ui.button("Apply") || ui.entered() {
+                let t = typed;
+                t.trim();
+                set_cfg(#{ discord: #{ channels: t } });
+                this.edits.remove("discord_channels");
+            } else if typed != d.channels {
+                this.edits.discord_channels = typed;
+            }
+            ui.end();
+            ui.small("In Discord: Settings → Advanced → Developer Mode on, then right-click the voice channel → Copy Channel ID. Several: commas between. The Discord app must be running on this PC.");
+            let pairs = [["", "(none: mouths only flap while their person talks)"]];
+            for a in this.lists.audio { pairs.push([a, a]); }
+            if d.source != "" && !this.lists.audio.contains(d.source) { pairs.push([d.source, `${d.source} (not in OBS now)`]); }
+            let v = pick(ui, "Discord's sound", d.source, pairs);
+            if v != d.source { set_cfg(#{ discord: #{ source: v } }); }
+            ui.small(`Now: ${s.discord_sound_status}`);
+            ui.small("An Application Audio Capture of Discord in OBS. Heard as the microphone above is (its gate, smoothing, vowels, shapes); each avatar's width is its own Voice intensity.");
+            let tg = pick(ui, "Several talking at once", d.together, [["flap", "Each jaw flaps open and shut"], ["hold", "Each jaw held open"]]);
+            if tg != d.together { set_cfg(#{ discord: #{ together: tg } }); }
+            if s.discord_people.len() > 0 {
+                let names = "";
+                for p in s.discord_people {
+                    if names != "" { names += ", "; }
+                    names += p[1];
+                }
+                ui.small(`In the call: ${names}. Pick one in each avatar's source properties → 🎤 Voice.`);
+            }
         },
         "Network" => {
             input_on(ui, c, "network", "Input from another computer (its keyboard, mouse and controller)");

@@ -253,6 +253,9 @@ pub struct Rig {
     chest_last: Option<(Vec3, Quat)>,
     /// The source's thumb setting (Motion's), for the controller's fingers
     thumb_lift: f32,
+    /// Its voice (the source's 🎤 Voice: "" the microphone, "none",
+    /// "discord:<user id>") and how wide that opens its mouth
+    pub voice: (String, f32),
     /// The next blink, when no face is tracked (seconds on `time`)
     next_blink: f32,
     pub points: Vec<Vec<[f32; 4]>>,
@@ -366,6 +369,7 @@ impl Rig {
             desk: None,
             chest_last: None,
             thumb_lift: 0.0,
+            voice: (String::new(), 1.0),
             next_blink: 2.0,
             script: None,
             look: Default::default(),
@@ -791,7 +795,7 @@ impl Rig {
             head: angles,
             time: self.time,
             dt,
-            mic: crate::lipsync::mouth().map(|m| m.open).unwrap_or(0.0),
+            mic: self.heard().map(|m| m.open).unwrap_or(0.0),
             tracked: self.face.arkit.to_vec(),
             face: self.face.arkit.iter().any(|v| *v != 0.0),
             positions: (0..model.nodes.len()).map(|i| self.pose.position(i)).collect(),
@@ -907,8 +911,8 @@ impl Rig {
                 }
             }
         }
-        // The microphone's mouth (the Lipsync filter), as its mode says
-        if let Some(mouth) = crate::lipsync::mouth() {
+        // Its voice's mouth (the microphone, or its Discord person), as its mode says
+        if let Some(mouth) = self.heard() {
             use crate::lipsync::Mode;
             let tracked = targets.shapes.is_some();
             if !(mouth.mode == Mode::Fallback && tracked) {
@@ -968,6 +972,11 @@ impl Rig {
 }
 
 impl Rig {
+    /// The mouth its voice makes now (lipsync.rs), None when shut
+    fn heard(&self) -> Option<crate::lipsync::Mouth> {
+        crate::lipsync::mouth_for(&self.voice.0, self.voice.1, self.time)
+    }
+
     /// The microphone's mouth on the shape keys, as the filter's "vowel
     /// shapes" says: VRM (each vowel its key: the filter's own name, else
     /// Fcl_MTH_<vowel>) or ARKit (each vowel a mix of ARKit's mouth shapes);
