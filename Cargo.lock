@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "theater_puppet"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "glam",
  "gltf",
