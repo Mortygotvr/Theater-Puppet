@@ -210,7 +210,7 @@ api! {
     gs_draw_sprite: fn(Ptr, u32, u32, u32);
     gs_texture_create: fn(u32, u32, u32, u32, *const *const u8, u32) -> Ptr;
     gs_texture_destroy: fn(Ptr);
-    // A texture's pixels replaced (phone.rs: each video frame)
+    // A texture's pixels replaced (Theater Puppet Phone's source: each video frame)
     gs_texture_set_image: fn(Ptr, *const u8, u32, bool);
     gs_effect_create: fn(*const c_char, *const c_char, *mut *mut c_char) -> Ptr;
     gs_effect_destroy: fn(Ptr);

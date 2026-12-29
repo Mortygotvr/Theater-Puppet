@@ -14,13 +14,11 @@ pub mod discord;
 pub mod link;
 pub mod lipsync;
 pub mod filters;
-pub mod h264;
 pub mod ik;
 pub mod model;
 pub mod motion;
 pub mod obs;
 pub mod parts;
-pub mod phone;
 pub mod place;
 pub mod plane;
 pub mod points;
@@ -95,12 +93,26 @@ fn obs_user_dir() -> PathBuf {
     }
 }
 
-/// theater_puppet.log, in OBS's logs folder
-pub fn log_path() -> PathBuf {
-    obs_user_dir().join("logs").join("theater_puppet.log")
+/// The log's file name in OBS's logs folder: theater_puppet.log, unless
+/// another plugin built with this code names its own (set_log_name)
+static LOG_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+fn log_name() -> &'static str {
+    LOG_NAME.get().copied().unwrap_or("theater_puppet.log")
 }
 
-/// A line in OBS's logs folder, theater_puppet.log
+/// Another plugin built with Puppet's code (Theater Puppet Phone's) logs
+/// to its own file: set once, before the first line
+pub fn set_log_name(name: &'static str) {
+    let _ = LOG_NAME.set(name);
+}
+
+/// The log, in OBS's logs folder
+pub fn log_path() -> PathBuf {
+    obs_user_dir().join("logs").join(log_name())
+}
+
+/// A line in OBS's logs folder (theater_puppet.log)
 pub fn log(msg: &str) {
     if cfg!(test) {
         return;
@@ -112,14 +124,14 @@ pub fn log(msg: &str) {
     use std::io::Write;
     let dir = obs_user_dir().join("logs");
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("theater_puppet.log")) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(log_name())) {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let _ = writeln!(f, "{secs}: {msg}");
     }
 }
 
 /// Panics otherwise vanish on Windows, where OBS has no console
-fn install_panic_logger() {
+pub fn install_panic_logger() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
         let default_hook = std::panic::take_hook();
@@ -131,26 +143,32 @@ fn install_panic_logger() {
 }
 
 // ---------------------------------------------------------------------------
-// The OBS module
+// The OBS module (its feature "obs-module", on by default: off when another
+// plugin builds Puppet's code in, Theater Puppet Phone's, which has its own)
 
+#[cfg(feature = "obs-module")]
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_ver() -> u32 {
     30u32 << 24
 }
 
+#[cfg(feature = "obs-module")]
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_set_pointer(_module: *mut std::ffi::c_void) {}
 
+#[cfg(feature = "obs-module")]
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_name() -> *const std::ffi::c_char {
     c"Theater Puppet".as_ptr()
 }
 
+#[cfg(feature = "obs-module")]
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_description() -> *const std::ffi::c_char {
     c"Draws a Theater Rig avatar (GLB) as an OBS source".as_ptr()
 }
 
+#[cfg(feature = "obs-module")]
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_load() -> bool {
     install_panic_logger();
@@ -165,7 +183,6 @@ pub extern "C" fn obs_module_load() -> bool {
     place::register();
     camera::register();
     remote::register();
-    phone::register();
     lipsync::register();
     // Tracking: its inputs (its settings are in the Puppet Configuration
     // window, theater-scripts/puppet_configuration.rhai, which Theater Scene
@@ -175,6 +192,7 @@ pub extern "C" fn obs_module_load() -> bool {
     true
 }
 
+#[cfg(feature = "obs-module")]
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_unload() {
     // The microphone's source let go (its reference kept while listened to)
@@ -188,7 +206,7 @@ pub extern "C" fn obs_module_unload() {
 
 /// Keeps the DLL loaded until OBS exits: its menu item and the tracking
 /// inputs' threads call into it, and may outlive obs_module_unload.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "obs-module"))]
 fn pin_module() {
     unsafe extern "system" {
         fn GetModuleHandleExW(flags: u32, module_name: *const u16, module: *mut *mut std::ffi::c_void) -> i32;
@@ -201,7 +219,7 @@ fn pin_module() {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "obs-module"))]
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: *mut std::ffi::c_void, reason: u32, _reserved: *mut std::ffi::c_void) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;

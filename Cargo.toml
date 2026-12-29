@@ -10,6 +10,12 @@ license = "GPL-2.0-or-later"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Its OBS module (obs_module_load…): off when another plugin builds Puppet's
+# code in (Theater Puppet Phone: default-features = false)
+default = ["obs-module"]
+obs-module = []
+
 
 [dependencies]
 # The avatar: glTF binary, its textures decoded (PNG, JPEG), material extras
