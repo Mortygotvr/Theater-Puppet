@@ -132,11 +132,12 @@ mod tests {
     #[test]
     fn vertex_inputs_have_no_gap() {
         let effect = include_str!("puppet.effect");
-        for name in ["VertIn", "PartIn"] {
+        for name in ["VertIn"] {
             let body = effect.split(&format!("struct {name} {{")).nth(1).unwrap().split("};").next().unwrap();
             let found: Vec<usize> = body.lines().filter_map(|l| l.split(": TEXCOORD").nth(1)?.trim_end_matches(';').parse().ok()).collect();
             assert_eq!(found, (0..found.len()).collect::<Vec<_>>(), "{name}");
-            assert!(name != "VertIn" || found.len() == 7);
+            // (UVs, parts x3, rest, outline, grid, bones, weights: render.rs make_meshes)
+            assert_eq!(found.len(), 9);
         }
     }
 

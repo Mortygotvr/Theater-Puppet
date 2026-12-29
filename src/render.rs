@@ -250,6 +250,8 @@ struct Params {
     roughness: Ptr,
     coat: Ptr,
     coat_roughness: Ptr,
+    /// The bones a mesh skinned on the GPU moves with (its palette)
+    bones: Ptr,
 }
 
 /// A reflection this frame: the picture (an OBS source drawn), how much of
@@ -377,6 +379,7 @@ impl Shader {
             roughness: p("roughness"),
             coat: p("coat"),
             coat_roughness: p("coat_roughness"),
+            bones: p("bones"),
         };
         let mut numeric = Vec::new();
         unsafe {
@@ -484,6 +487,21 @@ struct Mesh {
     /// one), and how many points: the outline pushes along their averaged
     /// normal. Empty when no two vertices share a place (its own normals do)
     weld: (Vec<u32>, usize),
+    /// Posed on the GPU (update_pose): its vertices are its own, before its
+    /// bones (`bones`: their nodes and inverse bind matrices) place them;
+    /// with no bones, they come skinned (too many bones for the GPU)
+    gpu: bool,
+    bones: Vec<(usize, Mat4)>,
+    /// Its palette for the shader (MAX_BONES matrices, as OBS takes them)
+    palette: std::sync::Mutex<Vec<[f32; 16]>>,
+}
+
+/// The palette's matrices as the shader takes them (transposed, as OBS does
+/// with its own), padded to MAX_BONES
+fn palette_of(matrices: impl Iterator<Item = Mat4>) -> Vec<[f32; 16]> {
+    let mut out: Vec<[f32; 16]> = matrices.take(crate::pose::MAX_BONES).map(|m| m.transpose().to_cols_array()).collect();
+    out.resize(crate::pose::MAX_BONES, Mat4::IDENTITY.to_cols_array());
+    out
 }
 
 /// The vertices at the same place (`positions`, at rest) as one point each:
@@ -610,9 +628,9 @@ fn placed_uvs(uvs: &[[f32; 2]], st: [f32; 4]) -> Vec<[f32; 2]> {
 
 /// A model's meshes, textures and materials on the GPU, as layer `layer`
 /// (its materials' and textures' places after `materials` and `textures`)
-fn upload_meshes(model: &Model, layer: usize, materials: usize, textures: usize) -> (Vec<Mesh>, Vec<Ptr>, Vec<Material>) {
+fn upload_meshes(model: &Model, layer: usize, materials: usize, textures: usize, gpu: bool) -> (Vec<Mesh>, Vec<Ptr>, Vec<Material>) {
     let (new_textures, new_materials) = upload_looks(model, textures);
-    (make_meshes(model, layer, materials), new_textures, new_materials)
+    (make_meshes(model, layer, materials, gpu), new_textures, new_materials)
 }
 
 /// A model's textures, and its materials pointing at them (from `textures` on)
@@ -635,15 +653,34 @@ fn upload_looks(model: &Model, textures: usize) -> (Vec<Ptr>, Vec<Material>) {
     (new_textures, new_materials)
 }
 
-/// A model's meshes (its own vertex buffers), their materials from `materials` on
-fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
+/// A model's meshes (its own vertex buffers), their materials from `materials`
+/// on. `gpu`: posed on the GPU (update_pose), else its vertices come posed
+/// (update_vertices)
+fn make_meshes(model: &Model, layer: usize, materials: usize, gpu: bool) -> Vec<Mesh> {
     let api = obs::api();
     let mut meshes = Vec::new();
     let straight = crate::blocks::straighten(model);
+    let rest_world = gpu.then(|| crate::pose::Pose::rest(model).world);
     for (prim, p) in model.primitives.iter().enumerate() {
         let n = p.positions.len();
-        let points: Vec<[f32; 4]> = p.positions.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect();
-        let normals: Vec<[f32; 4]> = p.normals.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect();
+        // Skinned on the GPU: its own vertices (before its bones), its bones and weights
+        let palette = if gpu { crate::pose::palette(model, prim) } else { None };
+        let (own_p, own_n) = match (&palette, &p.binding) {
+            (Some(_), crate::model::Binding::Skin { positions, normals, .. } | crate::model::Binding::Node { positions, normals, .. }) => (positions, normals),
+            _ => (&p.positions, &p.normals),
+        };
+        let points: Vec<[f32; 4]> = own_p.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect();
+        let normals: Vec<[f32; 4]> = own_n.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect();
+        let rest_points: Vec<[f32; 4]> = p.positions.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect();
+        let (joints, weights) = match &palette {
+            Some(pal) => (pal.joints.clone(), pal.weights.clone()),
+            None => (vec![[0.0; 4]; n], vec![[1.0, 0.0, 0.0, 0.0]; n]),
+        };
+        let bones: Vec<(usize, Mat4)> = palette.as_ref().map(|pal| pal.nodes.iter().copied().zip(pal.inverse_bind.iter().copied()).collect()).unwrap_or_default();
+        let first = match &rest_world {
+            Some(world) if !bones.is_empty() => palette_of(bones.iter().map(|(node, ib)| world[*node] * *ib)),
+            _ => palette_of(std::iter::empty()),
+        };
         let welded = weld(&p.positions);
         let vb = unsafe {
             // libobs's gs_vbdata_create is an inline bzalloc: the same here
@@ -658,19 +695,22 @@ fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
             // TEXCOORD4: where it is at rest (a gradient runs along it, fixed on the body)
             // TEXCOORD5: the outline's normals (outline_normals)
             // TEXCOORD6: where it is on its bone (blocks.rs: a style's big pixels)
-            (*data).num_tex = 7;
-            let tv = obs_copy(&[0, 1, 2, 3, 4, 5, 6].map(|i| obs::TVertArray { width: if i == 0 { 2 } else { 4 }, array: std::ptr::null_mut() }));
+            // TEXCOORD7, 8: its bones (in its palette) and their weights (the GPU skins it)
+            (*data).num_tex = 9;
+            let tv = obs_copy(&[0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| obs::TVertArray { width: if i == 0 { 2 } else { 4 }, array: std::ptr::null_mut() }));
             // Where its material's texture placement puts them
             (*tv).array = obs_copy(&placed_uvs(&p.uvs, model.materials[p.material].uv)) as *mut _;
             for group in 0..3 {
                 let channels: Vec<[f32; 4]> = p.parts.iter().map(|&k| std::array::from_fn(|c| if k as usize == group * 4 + c { 1.0 } else { 0.0 })).collect();
                 (*tv.add(1 + group)).array = obs_copy(&channels) as *mut _;
             }
-            (*tv.add(4)).array = obs_copy(&points) as *mut _;
+            (*tv.add(4)).array = obs_copy(&rest_points) as *mut _;
             (*tv.add(5)).array = obs_copy(&outline_normals(&normals, &welded)) as *mut _;
             (*tv.add(6)).array = obs_copy(&crate::blocks::grid(p, &straight, model)) as *mut _;
+            (*tv.add(7)).array = obs_copy(&joints) as *mut _;
+            (*tv.add(8)).array = obs_copy(&weights) as *mut _;
             (*data).tvarray = tv;
-            // Dynamic: re-posed every frame (update_vertices)
+            // Dynamic: its vertices change (posed, or shape keys at work)
             (api.gs_vertexbuffer_create)(data, obs::GS_DYNAMIC)
         };
         let ib = unsafe { (api.gs_indexbuffer_create)(obs::GS_UNSIGNED_LONG, obs_copy(&p.indices) as *mut _, p.indices.len(), 0) };
@@ -683,23 +723,96 @@ fn make_meshes(model: &Model, layer: usize, materials: usize) -> Vec<Mesh> {
                 rest[k] = [rest[k][0].min(v[k]), rest[k][1].max(v[k])];
             }
         }
-        meshes.push(Mesh { vb, ib, count: p.indices.len() as u32, material: p.material + materials, prim, vertices: n, layer, local_material: p.material, uvs: p.uvs.clone(), rest, weld: welded });
+        meshes.push(Mesh {
+            vb,
+            ib,
+            count: p.indices.len() as u32,
+            material: p.material + materials,
+            prim,
+            vertices: n,
+            layer,
+            local_material: p.material,
+            uvs: p.uvs.clone(),
+            rest,
+            weld: welded,
+            gpu,
+            bones,
+            palette: std::sync::Mutex::new(first),
+        });
     }
     meshes
 }
 
+/// A section timed until dropped (timing.rs)
+struct Done(std::time::Instant, &'static str);
+impl Drop for Done {
+    fn drop(&mut self) {
+        crate::timing::section(self.1, self.0.elapsed());
+    }
+}
+
 /// Posed vertices into meshes' vertex buffers (each its primitive's)
 fn write_vertices<'a>(meshes: impl Iterator<Item = &'a Mesh>, points: &[Vec<[f32; 4]>], normals: &[Vec<[f32; 4]>]) {
-    let api = obs::api();
     for mesh in meshes {
         let (Some(p), Some(n)) = (points.get(mesh.prim), normals.get(mesh.prim)) else { continue };
+        write_mesh(mesh, p, n);
+    }
+}
+
+/// A pose (pose.rs) onto meshes posed on the GPU: their palettes, and the
+/// vertices that changed
+fn write_pose<'a>(meshes: impl Iterator<Item = &'a Mesh>, frame: &crate::pose::PoseFrame) {
+    for mesh in meshes.filter(|m| m.gpu) {
+        if let Some(Some((p, n))) = frame.vertices.get(mesh.prim) {
+            write_mesh(mesh, p, n);
+        }
+        let palette = if mesh.bones.is_empty() {
+            // Skinned on the CPU: only placed
+            palette_of(std::iter::once(frame.root))
+        } else {
+            palette_of(mesh.bones.iter().map(|(node, ib)| frame.root * frame.world.get(*node).copied().unwrap_or(Mat4::IDENTITY) * *ib))
+        };
+        *mesh.palette.lock().unwrap() = palette;
+    }
+}
+
+/// A mesh to draw in a pass, and what it's drawn with (Gpu::pass)
+struct Draw<'a> {
+    mesh: &'a Mesh,
+    material: &'a Material,
+    /// Its colour slot's colour on it, and the slot's look
+    recoloured: Option<Material>,
+    look: Option<crate::colorfx::Look>,
+    textures: &'a [Ptr],
+    /// Its colour slot's parts at rest (a gradient runs over them)
+    rest: [[f32; 2]; 3],
+    shows: f32,
+    tile: [f32; 4],
+    mix: f32,
+    place: [f32; 4],
+}
+
+/// A mesh's palette for its next draw (`param`: the shader's `bones`)
+unsafe fn set_palette(param: Ptr, mesh: &Mesh) {
+    if param.is_null() {
+        return;
+    }
+    let palette = mesh.palette.lock().unwrap();
+    unsafe { (obs::api().gs_effect_set_val)(param, palette.as_ptr() as *const _, palette.len() * std::mem::size_of::<[f32; 16]>()) };
+}
+
+/// One mesh's vertices into its vertex buffer
+fn write_mesh(mesh: &Mesh, p: &[[f32; 4]], n: &[[f32; 4]]) {
+    let api = obs::api();
+    let _done = Done(std::time::Instant::now(), "upload vertices");
+    {
         if p.len() != mesh.vertices || n.len() != mesh.vertices {
-            continue;
+            return;
         }
         unsafe {
             let data = (api.gs_vertexbuffer_get_data)(mesh.vb);
             if data.is_null() || (*data).num != mesh.vertices {
-                continue;
+                return;
             }
             std::ptr::copy_nonoverlapping(p.as_ptr(), (*data).points, mesh.vertices);
             std::ptr::copy_nonoverlapping(n.as_ptr(), (*data).normals, mesh.vertices);
@@ -758,6 +871,9 @@ pub struct Gpu {
     /// The Puppet Characters drawn in it (drawn as prefabs, by their id): each
     /// one's own colour slots, in place of the Puppet's
     pub own_colors: std::sync::Mutex<std::collections::HashMap<u64, std::collections::HashMap<u32, crate::colorfx::Look>>>,
+    /// The avatar's size (1 as exported): grown or shrunk from its feet, the
+    /// camera framing it as at 1 (what's in its space with it)
+    pub size: std::sync::Mutex<f32>,
     /// The colliders to show this frame (their ends, and how thick at each): empty, none
     pub capsules: std::sync::Mutex<Vec<(Vec3, Vec3, f32, f32)>>,
     /// How much of each layer shows (0 not drawn, below 1 dissolving; missing: 1)
@@ -766,8 +882,10 @@ pub struct Gpu {
     pub part_fade: std::sync::Mutex<Vec<((usize, usize), f32)>>,
     /// Where a reflection source is drawn (render_source)
     env_rt: Ptr,
-    /// Anti-aliasing at 4x: the picture halved once on its way down
+    /// Anti-aliasing at 4x: the picture halved once on its way down; and
+    /// halved to the size shown (shrunk before the ink and FXAA)
     down: Ptr,
+    down1: Ptr,
     /// FXAA's shader and its output
     fxaa: Ptr,
     fxaa_rt: Ptr,
@@ -899,7 +1017,7 @@ fn project(cam: &Camera, width: u32, height: u32, p: Vec3) -> [f32; 3] {
 }
 
 /// The camera for a model from `min` to `max` (Gpu::camera)
-fn camera(min: Vec3, max: Vec3, width: u32, height: u32, view: View) -> Camera {
+fn camera(min: Vec3, max: Vec3, width: u32, height: u32, view: View, size_of: f32) -> Camera {
     let size = max - min;
     let centre = (min + max) * 0.5;
     let fov = 30f32.to_radians();
@@ -908,7 +1026,9 @@ fn camera(min: Vec3, max: Vec3, width: u32, height: u32, view: View) -> Camera {
     // The avatar's middle on the origin; the camera goes around it on a
     // circle (Turn: a body turn of the same degrees looks the same; Puppet
     // Place's turn turns the body, motion.rs), looking at it
-    let model = Mat4::from_translation(Vec3::new(-centre.x, 0.0, -centre.z));
+    // Its size: grown or shrunk from its feet (the floor stays), framed as at 1
+    let grown = size_of.clamp(0.01, 100.0);
+    let model = Mat4::from_scale(Vec3::splat(grown)) * Mat4::from_translation(Vec3::new(-centre.x, 0.0, -centre.z));
     let visible = size.y * 1.08 / view.zoom.max(0.05);
     let target = Vec3::new(0.0, centre.y + view.height * size.y * 0.5, 0.0);
     // `visible` is the height in view at its front (its depth before its
@@ -925,7 +1045,7 @@ fn camera(min: Vec3, max: Vec3, width: u32, height: u32, view: View) -> Camera {
     // Position: where the avatar is in the picture, as the camera sees it
     // (its right, up, towards the camera): the camera's circle goes with it
     let look = Mat4::from_translation(view.position) * Mat4::look_at_rh(eye, target, Vec3::Y);
-    let far = distance + size.length() * 2.0 + view.position.z.abs();
+    let far = distance + size.length() * 2.0 * grown.max(1.0) + view.position.z.abs();
     let proj = if view.orthographic {
         // The same size as the perspective shows at the avatar's middle
         let h = half;
@@ -950,7 +1070,7 @@ impl Gpu {
     /// Uploads the model. Call on the graphics thread.
     pub fn upload(model: &Model) -> Result<Gpu, String> {
         let api = obs::api();
-        let (meshes, textures, materials) = upload_meshes(model, 0, 0, 0);
+        let (meshes, textures, materials) = upload_meshes(model, 0, 0, 0, true);
         let target = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_Z24_S8) };
         if target.is_null() {
             return Err("no off-screen texture".into());
@@ -961,6 +1081,7 @@ impl Gpu {
         let depth_rt = unsafe { (api.gs_texrender_create)(obs::GS_R32F, obs::GS_Z24_S8) };
         let env_rt = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
         let down = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
+        let down1 = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
         let fxaa_rt = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
         let taa_rt = unsafe { [(api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE), (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE)] };
         let fxaa = create_effect(FXAA, c"fxaa.effect").unwrap_or_else(|e| {
@@ -989,6 +1110,7 @@ impl Gpu {
             main_textures: textures.len(),
             colors: Default::default(),
             own_colors: Default::default(),
+            size: std::sync::Mutex::new(1.0),
             capsules: Default::default(),
             fade: Default::default(),
             part_fade: Default::default(),
@@ -1007,6 +1129,7 @@ impl Gpu {
             parts_rt,
             env_rt,
             down,
+            down1,
             fxaa,
             fxaa_rt,
             taa,
@@ -1024,7 +1147,7 @@ impl Gpu {
 
     /// The camera: the avatar centred, `zoom` x its height in view
     fn camera(&self, width: u32, height: u32, view: View) -> Camera {
-        camera(self.min, self.max, width, height, view)
+        camera(self.min, self.max, width, height, view, *self.size.lock().unwrap())
     }
 
     /// Draws the avatar into the current target, `out_w` x `out_h`, with
@@ -1135,14 +1258,25 @@ impl Gpu {
             if texture.is_null() {
                 return;
             }
+            // Supersampled, with no filters and no TAA: shrunk first, then the
+            // ink lines and FXAA on the picture as it's shown (at 4x, 16 times
+            // fewer pixels; the lines' widths and wobble stay as they were)
+            let mut shrunk = false;
+            if aa > 1 && filters.is_empty() && !taa {
+                if let Some(t) = self.shrink(texture, out_w, out_h, aa) {
+                    texture = t;
+                    shrunk = true;
+                }
+            }
+            let (pw, ph) = if shrunk { (out_w, out_h) } else { (width, height) };
             // The avatar's normals and distances: for the ink lines, and filters asking for them
             let gbuf = if frame.lines.width > 0.0 || filters.iter().any(|f| f.wants_gbuf) {
-                self.gbuffer(width, height, &cam, shader, frame)
+                self.gbuffer(pw, ph, &cam, shader, frame)
             } else {
                 None
             };
             if let (true, Some(g)) = (frame.lines.width > 0.0, gbuf) {
-                if let Some(inked) = self.ink(texture, g, width, height, aa as f32, frame) {
+                if let Some(inked) = self.ink(texture, g, pw, ph, aa as f32, frame, (width, height)) {
                     texture = inked;
                 }
             }
@@ -1163,7 +1297,7 @@ impl Gpu {
                     st.valid = true;
                 }
             } else if method == AntiAlias::Fxaa && !self.fxaa.is_null() && !self.fxaa_rt.is_null() {
-                if let Some(t) = self.post(self.fxaa, self.fxaa_rt, texture, width, height, || {}) {
+                if let Some(t) = self.post(self.fxaa, self.fxaa_rt, texture, pw, ph, || {}) {
                     texture = t;
                 }
             }
@@ -1186,28 +1320,14 @@ impl Gpu {
                 }
             }
             if crate::snapshot::wanted() {
-                crate::snapshot::save(texture, width, height);
+                crate::snapshot::save(texture, pw, ph);
             }
             let effect = (api.obs_get_base_effect)(obs::OBS_EFFECT_DEFAULT);
             // 4x: halved first (each step down by 2 is a straight average of
             // 2x2 pixels, the bilinear sample landing between them)
-            if aa == 4 && !self.down.is_null() {
-                (api.gs_texrender_reset)(self.down);
-                if (api.gs_texrender_begin)(self.down, out_w * 2, out_h * 2) {
-                    (api.gs_clear)(obs::GS_CLEAR_COLOR, &[0.0; 4], 1.0, 0);
-                    (api.gs_ortho)(0.0, (out_w * 2) as f32, 0.0, (out_h * 2) as f32, -100.0, 100.0);
-                    (api.gs_blend_state_push)();
-                    (api.gs_enable_blending)(false);
-                    (api.gs_effect_set_texture)(param(effect, "image"), texture);
-                    while (api.gs_effect_loop)(effect, c"Draw".as_ptr()) {
-                        (api.gs_draw_sprite)(texture, 0, out_w * 2, out_h * 2);
-                    }
-                    (api.gs_blend_state_pop)();
-                    (api.gs_texrender_end)(self.down);
-                    let t = (api.gs_texrender_get_texture)(self.down);
-                    if !t.is_null() {
-                        texture = t;
-                    }
+            if aa == 4 && !shrunk {
+                if let Some(t) = self.halve(self.down, texture, out_w * 2, out_h * 2) {
+                    texture = t;
                 }
             }
             (api.gs_blend_state_push)();
@@ -1225,11 +1345,12 @@ impl Gpu {
         }
     }
 
-    /// The GLBs drawn with the avatar, in the same picture (layers 1, 2…),
-    /// in place of the ones before. Call on the graphics thread.
     /// The GLBs drawn with the avatar (its "Also draw" ones, then the
-    /// controller or desk): the first `framed` of them count in the camera's
-    /// framing with the avatar (a big prop beside a small avatar fits in view)
+    /// controller or desk), in the same picture (layers 1, 2…), in place of
+    /// the ones before: the first `framed` of them count in the camera's
+    /// framing with the avatar (a big prop beside a small avatar fits in
+    /// view), and are posed on the GPU (update_pose; the rest: update_vertices).
+    /// Call on the graphics thread.
     pub fn set_extras(&mut self, models: &[std::sync::Arc<Model>], framed: usize) {
         let (mut lo, mut hi) = self.main_bounds;
         for m in models.iter().take(framed) {
@@ -1253,7 +1374,7 @@ impl Gpu {
         }
         self.materials.truncate(self.main_materials);
         for (i, model) in models.iter().enumerate() {
-            let (meshes, textures, materials) = upload_meshes(model, i + 1, self.materials.len(), self.textures.len());
+            let (meshes, textures, materials) = upload_meshes(model, i + 1, self.materials.len(), self.textures.len(), i < framed);
             self.meshes.extend(meshes);
             self.textures.extend(textures);
             self.materials.extend(materials);
@@ -1337,18 +1458,27 @@ impl Gpu {
         write_vertices(self.meshes.iter().filter(|m| m.layer == layer), points, normals);
     }
 
+    /// Layer `layer`'s pose (pose::Posed::frame) onto its meshes posed on the GPU.
+    /// Call on the graphics thread.
+    pub fn update_pose(&self, layer: usize, frame: &crate::pose::PoseFrame) {
+        write_pose(self.meshes.iter().filter(|m| m.layer == layer), frame);
+    }
+
     /// The prefabs on screen now (id, its GLB's key, its model, how much
     /// shows): a new one gets its meshes (its GLB's textures uploaded the
     /// first time), a gone one's are freed, a GLB no copy uses any more too.
     /// Call on the graphics thread.
-    pub fn sync_prefabs(&mut self, now: &[(u64, String, std::sync::Arc<Model>, f32)]) {
+    /// (`now`'s last: posed on the GPU, update_prefab_pose.) The ids whose
+    /// meshes were made this time (as the model is: what's shaped, sent again)
+    pub fn sync_prefabs(&mut self, now: &[(u64, String, std::sync::Arc<Model>, f32, bool)]) -> Vec<u64> {
         let pf = &mut self.prefabs;
         let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut pf.shown).into_iter().partition(|(id, ..)| now.iter().any(|(n, ..)| n == id));
         pf.shown = keep;
         for (_, _, meshes, _) in gone {
             destroy_meshes(meshes);
         }
-        for (id, key, model, fade) in now {
+        let mut made = Vec::new();
+        for (id, key, model, fade, gpu) in now {
             if let Some(s) = pf.shown.iter_mut().find(|(i, ..)| i == id) {
                 s.3 = *fade;
                 // A new look (a picture plane's next frame): its textures, the
@@ -1364,7 +1494,8 @@ impl Gpu {
             if !pf.looks.contains_key(key) {
                 pf.looks.insert(key.clone(), upload_looks(model, 0));
             }
-            pf.shown.push((*id, key.clone(), make_meshes(model, 0, 0), *fade));
+            pf.shown.push((*id, key.clone(), make_meshes(model, 0, 0, *gpu), *fade));
+            made.push(*id);
         }
         let unused: Vec<String> = pf.looks.keys().filter(|k| !pf.shown.iter().any(|(_, key, ..)| key == *k)).cloned().collect();
         for k in unused {
@@ -1372,12 +1503,20 @@ impl Gpu {
                 destroy_textures(textures);
             }
         }
+        made
     }
 
     /// A prefab's posed vertices
     pub fn update_prefab(&self, id: u64, points: &[Vec<[f32; 4]>], normals: &[Vec<[f32; 4]>]) {
         if let Some((_, _, meshes, _)) = self.prefabs.shown.iter().find(|(i, ..)| *i == id) {
             write_vertices(meshes.iter(), points, normals);
+        }
+    }
+
+    /// A prefab posed on the GPU: its pose (pose::Posed::frame)
+    pub fn update_prefab_pose(&self, id: u64, frame: &crate::pose::PoseFrame) {
+        if let Some((_, _, meshes, _)) = self.prefabs.shown.iter().find(|(i, ..)| *i == id) {
+            write_pose(meshes.iter(), frame);
         }
     }
 
@@ -1462,6 +1601,43 @@ impl Gpu {
             }
         }
         out
+    }
+
+    /// `input` drawn into `target` at `width` x `height` (half its size: each
+    /// pixel the average of 2x2, the bilinear sample landing between them).
+    /// Its texture, or None.
+    unsafe fn halve(&self, target: Ptr, input: Ptr, width: u32, height: u32) -> Option<Ptr> {
+        let api = obs::api();
+        if target.is_null() {
+            return None;
+        }
+        unsafe {
+            let effect = (api.obs_get_base_effect)(obs::OBS_EFFECT_DEFAULT);
+            (api.gs_texrender_reset)(target);
+            if !(api.gs_texrender_begin)(target, width, height) {
+                return None;
+            }
+            (api.gs_clear)(obs::GS_CLEAR_COLOR, &[0.0; 4], 1.0, 0);
+            (api.gs_ortho)(0.0, width as f32, 0.0, height as f32, -100.0, 100.0);
+            (api.gs_blend_state_push)();
+            (api.gs_enable_blending)(false);
+            (api.gs_effect_set_texture)(param(effect, "image"), input);
+            while (api.gs_effect_loop)(effect, c"Draw".as_ptr()) {
+                (api.gs_draw_sprite)(input, 0, width, height);
+            }
+            (api.gs_blend_state_pop)();
+            (api.gs_texrender_end)(target);
+            let t = (api.gs_texrender_get_texture)(target);
+            (!t.is_null()).then_some(t)
+        }
+    }
+
+    /// The supersampled picture (`aa` 2 or 4) down to `out_w` x `out_h`, by halves
+    unsafe fn shrink(&self, input: Ptr, out_w: u32, out_h: u32, aa: u32) -> Option<Ptr> {
+        unsafe {
+            let input = if aa == 4 { self.halve(self.down, input, out_w * 2, out_h * 2)? } else { input };
+            self.halve(self.down1, input, out_w, out_h)
+        }
     }
 
     /// `input` through `effect` (image, texel, technique Draw; `set` gives the
@@ -1630,8 +1806,11 @@ impl Gpu {
     /// Ink lines over `picture`: where the avatar's normals and distances
     /// (`gbuf`) change sharply (ink.effect), into `inked`. Its texture, or
     /// None when it couldn't draw.
-    /// `scale`: the anti-aliasing's (the lines as wide on the picture shown).
-    unsafe fn ink(&self, picture: Ptr, gbuf: Ptr, width: u32, height: u32, scale: f32, frame: &Frame) -> Option<Ptr> {
+    /// `scale`: the anti-aliasing's (the lines as wide on the picture shown);
+    /// `units`: the size its widths and wobble are measured in (the
+    /// supersampled picture's, also when drawn on the shrunk one)
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn ink(&self, picture: Ptr, gbuf: Ptr, width: u32, height: u32, scale: f32, frame: &Frame, units: (u32, u32)) -> Option<Ptr> {
         let api = obs::api();
         let ink = self.ink.as_ref()?;
         let values = FrameValues { mvp: [0.0; 16], view: [0.0; 16], light: [0.0; 4], light_color: [1.0; 4], eye: [0.0; 4], time: seconds(), frame, reflection: None };
@@ -1648,7 +1827,7 @@ impl Gpu {
             let p = |n: &str| param(ink.effect, n);
             (api.gs_effect_set_texture)(p("image"), picture);
             (api.gs_effect_set_texture)(p("gbuf"), gbuf);
-            (api.gs_effect_set_vec2)(p("texel"), &[1.0 / width as f32, 1.0 / height as f32]);
+            (api.gs_effect_set_vec2)(p("texel"), &[1.0 / units.0 as f32, 1.0 / units.1 as f32]);
             (api.gs_effect_set_float)(p("width_px"), l.width * scale);
             (api.gs_effect_set_vec4)(p("ink_color"), &l.color);
             (api.gs_effect_set_float)(p("depth_sens"), l.depth.max(0.0001));
@@ -1691,7 +1870,6 @@ impl Gpu {
     /// Draws the meshes whose material `wanted`, with `technique`
     unsafe fn pass(&self, shader: &Shader, values: &FrameValues, technique: &std::ffi::CStr, wanted: impl Fn(&Material) -> bool) {
         let api = obs::api();
-        let mut first = true;
         let colors = self.colors.lock().unwrap().clone();
         let fade = self.fade.lock().unwrap().clone();
         let part_fade = self.part_fade.lock().unwrap().clone();
@@ -1707,6 +1885,8 @@ impl Gpu {
                 }
             }
         }
+        // What's drawn, in order
+        let mut items: Vec<Draw> = Vec::new();
         // The controller isn't a body part to hit
         let skip_layer = if technique == c"Parts" { *self.prop_layer.lock().unwrap() } else { None };
         for (i, mesh) in self.meshes.iter().enumerate() {
@@ -1718,66 +1898,100 @@ impl Gpu {
             }
             // Its colour slot's colour, when the slot has one
             let look = m.color_slot.and_then(|s| colors.get(&s)).copied();
-            let recoloured = look.map(|l| crate::model::looked(m, &l, l.a));
-            unsafe {
-                shader.set_frame(values);
-                self.set_material(shader, recoloured.as_ref().unwrap_or(m), &self.textures);
-                self.set_gradient(shader, m, look, m.color_slot.and_then(|s| slot_rest.get(&s)).copied().unwrap_or(mesh.rest));
-                // Its GLB fading, its tile crossfading (set after set_frame zeroed them)
-                let p = &shader.params;
-                (api.gs_effect_set_float)(p.glb_fade, shows.min(1.0));
-                let crossfade = uv_fade.get(i).copied().flatten().and_then(|f| Some((tile_map(f.from, *uv_now.get(i)?)?, f.time / f.duration.max(1e-3))));
-                let (map, mix) = crossfade.unwrap_or(([1.0, 1.0, 0.0, 0.0], 1.0));
-                (api.gs_effect_set_vec4)(p.tile_map, &map);
-                (api.gs_effect_set_float)(p.tile_mix, mix);
+            // Its tile crossfading
+            let crossfade = uv_fade.get(i).copied().flatten().and_then(|f| Some((tile_map(f.from, *uv_now.get(i)?)?, f.time / f.duration.max(1e-3))));
+            let (tile, mix) = crossfade.unwrap_or(([1.0, 1.0, 0.0, 0.0], 1.0));
+            items.push(Draw {
+                mesh,
+                material: m,
+                recoloured: look.map(|l| crate::model::looked(m, &l, l.a)),
+                look,
+                textures: &self.textures,
+                rest: m.color_slot.and_then(|s| slot_rest.get(&s)).copied().unwrap_or(mesh.rest),
+                shows,
+                tile,
+                mix,
                 // Where its UVs are placed now (its tile): undone for the other maps
-                (api.gs_effect_set_vec4)(p.uv_place, uv_now.get(i).unwrap_or(&m.uv));
-                if first {
-                    first = false;
-                    shader.log_unset(technique);
-                }
-                (api.gs_load_vertexbuffer)(mesh.vb);
-                (api.gs_load_indexbuffer)(mesh.ib);
-                while (api.gs_effect_loop)(shader.effect, technique.as_ptr()) {
-                    (api.gs_draw)(obs::GS_TRIS, 0, mesh.count);
-                }
-            }
+                place: *uv_now.get(i).unwrap_or(&m.uv),
+            });
         }
         // The prefabs, after (not body parts to hit: not in the parts map)
-        if technique == c"Parts" {
-            return;
-        }
         let own_colors = self.own_colors.lock().unwrap().clone();
-        for (id, key, meshes, shows) in &self.prefabs.shown {
-            let Some((textures, materials)) = self.prefabs.looks.get(key) else { continue };
-            if *shows <= 0.0 {
-                continue;
-            }
-            // A Puppet Character's own colours, a prefab the Puppet's
-            let colors = own_colors.get(id).unwrap_or(&colors);
-            for mesh in meshes {
-                let Some(m) = materials.get(mesh.material) else { continue };
-                if !wanted(m) {
+        if technique != c"Parts" {
+            for (id, key, meshes, shows) in &self.prefabs.shown {
+                let Some((textures, materials)) = self.prefabs.looks.get(key) else { continue };
+                if *shows <= 0.0 {
                     continue;
                 }
-                let look = m.color_slot.and_then(|s| colors.get(&s)).copied();
-                let recoloured = look.map(|l| crate::model::looked(m, &l, l.a));
-                unsafe {
-                    shader.set_frame(values);
-                    self.set_material(shader, recoloured.as_ref().unwrap_or(m), textures);
-                    self.set_gradient(shader, m, look, mesh.rest);
-                    let p = &shader.params;
-                    (api.gs_effect_set_float)(p.glb_fade, shows.min(1.0));
-                    (api.gs_effect_set_vec4)(p.tile_map, &[1.0, 1.0, 0.0, 0.0]);
-                    (api.gs_effect_set_float)(p.tile_mix, 1.0);
-                    (api.gs_effect_set_vec4)(p.uv_place, &m.uv);
-                    (api.gs_load_vertexbuffer)(mesh.vb);
-                    (api.gs_load_indexbuffer)(mesh.ib);
-                    while (api.gs_effect_loop)(shader.effect, technique.as_ptr()) {
-                        (api.gs_draw)(obs::GS_TRIS, 0, mesh.count);
+                // A Puppet Character's own colours, a prefab the Puppet's
+                let colors = own_colors.get(id).unwrap_or(&colors);
+                for mesh in meshes {
+                    let Some(m) = materials.get(mesh.material) else { continue };
+                    if !wanted(m) {
+                        continue;
                     }
+                    let look = m.color_slot.and_then(|s| colors.get(&s)).copied();
+                    items.push(Draw {
+                        mesh,
+                        material: m,
+                        recoloured: look.map(|l| crate::model::looked(m, &l, l.a)),
+                        look,
+                        textures,
+                        rest: mesh.rest,
+                        shows: *shows,
+                        tile: [1.0, 1.0, 0.0, 0.0],
+                        mix: 1.0,
+                        place: m.uv,
+                    });
                 }
             }
+        }
+        if items.is_empty() {
+            return;
+        }
+        unsafe {
+            let tech = (api.gs_effect_get_technique)(shader.effect, technique.as_ptr());
+            if tech.is_null() {
+                return;
+            }
+            // The frame's values once, then each mesh's own: one technique
+            // for every mesh (OBS forgets the values when a technique ends)
+            shader.set_frame(values);
+            self.set_draw(shader, &items[0]);
+            shader.log_unset(technique);
+            let passes = (api.gs_technique_begin)(tech);
+            for pass in 0..passes {
+                if !(api.gs_technique_begin_pass)(tech, pass) {
+                    continue;
+                }
+                for (n, item) in items.iter().enumerate() {
+                    if n > 0 || pass > 0 {
+                        self.set_draw(shader, item);
+                        (api.gs_effect_update_params)(shader.effect);
+                    }
+                    (api.gs_load_vertexbuffer)(item.mesh.vb);
+                    (api.gs_load_indexbuffer)(item.mesh.ib);
+                    (api.gs_draw)(obs::GS_TRIS, 0, item.mesh.count);
+                }
+                (api.gs_technique_end_pass)(tech);
+            }
+            (api.gs_technique_end)(tech);
+        }
+    }
+
+    /// One mesh's values for its draw: its material, colour, gradient, fade,
+    /// tile and bones (every one a mesh changes, so none is left from the last)
+    unsafe fn set_draw(&self, shader: &Shader, d: &Draw) {
+        let api = obs::api();
+        let p = &shader.params;
+        unsafe {
+            self.set_material(shader, d.recoloured.as_ref().unwrap_or(d.material), d.textures);
+            self.set_gradient(shader, d.material, d.look, d.rest);
+            (api.gs_effect_set_float)(p.glb_fade, d.shows.min(1.0));
+            (api.gs_effect_set_vec4)(p.tile_map, &d.tile);
+            (api.gs_effect_set_float)(p.tile_mix, d.mix);
+            (api.gs_effect_set_vec4)(p.uv_place, &d.place);
+            set_palette(p.bones, d.mesh);
         }
     }
 
@@ -1847,7 +2061,7 @@ impl Gpu {
                 (api.gs_texrender_destroy)(self.depth_rt);
             }
             (api.gs_texrender_destroy)(self.env_rt);
-            for t in [self.down, self.fxaa_rt, self.taa_rt[0], self.taa_rt[1]] {
+            for t in [self.down, self.down1, self.fxaa_rt, self.taa_rt[0], self.taa_rt[1]] {
                 if !t.is_null() {
                     (api.gs_texrender_destroy)(t);
                 }
@@ -1893,7 +2107,7 @@ mod tests {
         let (min, max) = (Vec3::new(-0.3, 0.0, -0.2), Vec3::new(0.3, 1.8, 0.2));
         for ortho in [false, true] {
             let v = View { zoom: 1.0, height: 0.0, yaw: 0.0, orbit: 0.0, orthographic: ortho, position: Vec3::ZERO, light: View::LIGHT, light_color: [1.0; 3] };
-            let cam = camera(min, max, 1920, 1080, v);
+            let cam = camera(min, max, 1920, 1080, v, 1.0);
             let mid = project(&cam, 1920, 1080, Vec3::new(0.0, 0.9, 0.0));
             let head = project(&cam, 1920, 1080, Vec3::new(0.0, 1.7, 0.0));
             let front = project(&cam, 1920, 1080, Vec3::new(0.0, 0.9, 0.2));
@@ -1918,9 +2132,9 @@ mod tests {
     fn turn_takes_the_camera_around_the_avatar() {
         let (min, max) = (Vec3::new(-0.3, 0.0, -0.15), Vec3::new(0.3, 1.7, 0.15));
         // At 0 the camera is in front (+Z); at 180 behind, at 90 on a side, always as far
-        let front = camera(min, max, 1920, 1080, view(0.0, false));
-        let back = camera(min, max, 1920, 1080, view(180.0, false));
-        let side = camera(min, max, 1920, 1080, view(90.0, false));
+        let front = camera(min, max, 1920, 1080, view(0.0, false), 1.0);
+        let back = camera(min, max, 1920, 1080, view(180.0, false), 1.0);
+        let side = camera(min, max, 1920, 1080, view(90.0, false), 1.0);
         assert!(front.eye.z > 1.0 && back.eye.z < -1.0, "{:?} {:?}", front.eye, back.eye);
         assert!(side.eye.z.abs() < 1e-3 && side.eye.x.abs() > 1.0, "{:?}", side.eye);
         assert!((front.eye.length() - back.eye.length()).abs() < 1e-4);
@@ -1937,10 +2151,10 @@ mod tests {
         // camera is as far from it, and it stays where it is in the picture
         let (min, max) = (Vec3::new(-0.8, 0.0, -0.15), Vec3::new(0.8, 1.7, 0.15));
         let moved = |orbit: f32| View { position: Vec3::new(-0.9, 0.0, -0.8), ..view(orbit, false) };
-        let at0 = camera(min, max, 1920, 1080, moved(0.0));
+        let at0 = camera(min, max, 1920, 1080, moved(0.0), 1.0);
         let mid0 = on_screen(&at0, Vec3::new(0.0, 0.85, 0.0));
         for orbit in [30.0, 90.0, 135.0, 180.0, -90.0] {
-            let cam = camera(min, max, 1920, 1080, moved(orbit));
+            let cam = camera(min, max, 1920, 1080, moved(orbit), 1.0);
             let d = glam::Vec2::new(cam.eye.x, cam.eye.z).length();
             assert!((d - glam::Vec2::new(at0.eye.x, at0.eye.z).length()).abs() < 1e-3, "{orbit}: {:?}", cam.eye);
             let mid = on_screen(&cam, Vec3::new(0.0, 0.85, 0.0));
@@ -1957,7 +2171,7 @@ mod tests {
         for orthographic in [false, true] {
             let mut last = 0.0;
             for zoom in [1.0, 4.0, 8.0, 16.0, 30.0, 50.0] {
-                let cam = camera(min, max, 1920, 1080, View { zoom, height: 0.5, ..view(0.0, orthographic) });
+                let cam = camera(min, max, 1920, 1080, View { zoom, height: 0.5, ..view(0.0, orthographic) }, 1.0);
                 let (a, b) = (on_screen(&cam, Vec3::new(0.0, 1.30, 0.0)), on_screen(&cam, Vec3::new(0.0, 1.31, 0.0)));
                 let size = b.y - a.y;
                 assert!(size > last * 1.4, "zoom {zoom} ({orthographic}): {size} after {last}");
@@ -1970,11 +2184,11 @@ mod tests {
     fn orthographic_has_no_perspective() {
         let (min, max) = (Vec3::new(-0.3, 0.0, -0.15), Vec3::new(0.3, 1.7, 0.15));
         // A point near the camera and one far from it, the same height: the same height in the picture
-        let ortho = camera(min, max, 1920, 1080, view(0.0, true));
+        let ortho = camera(min, max, 1920, 1080, view(0.0, true), 1.0);
         let (near, far) = (on_screen(&ortho, Vec3::new(0.2, 1.5, 0.15)), on_screen(&ortho, Vec3::new(0.2, 1.5, -0.15)));
         assert!((near.y - far.y).abs() < 1e-5 && (near.x - far.x).abs() < 1e-5, "{near:?} {far:?}");
         // With perspective, the near one is farther from the middle
-        let persp = camera(min, max, 1920, 1080, view(0.0, false));
+        let persp = camera(min, max, 1920, 1080, view(0.0, false), 1.0);
         let (near, far) = (on_screen(&persp, Vec3::new(0.2, 1.5, 0.15)), on_screen(&persp, Vec3::new(0.2, 1.5, -0.15)));
         assert!(near.x > far.x);
         // Both in the picture, the same size at its middle (switching doesn't jump)
@@ -1985,5 +2199,17 @@ mod tests {
             top.y - bottom.y
         };
         assert!((tall(&ortho) - tall(&persp)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn size_grows_it_from_its_feet() {
+        let (min, max) = (Vec3::new(-0.3, 0.0, -0.15), Vec3::new(0.3, 1.7, 0.15));
+        let one = camera(min, max, 1920, 1080, view(0.0, false), 1.0);
+        let two = camera(min, max, 1920, 1080, view(0.0, false), 2.0);
+        // The feet where they were; a point half as high, where the point was at 1
+        let (a, b) = (on_screen(&one, Vec3::ZERO), on_screen(&two, Vec3::ZERO));
+        assert!((a - b).truncate().length() < 1e-5, "{a:?} {b:?}");
+        let (a, b) = (on_screen(&one, Vec3::new(0.2, 1.2, 0.1)), on_screen(&two, Vec3::new(0.1, 0.6, 0.05)));
+        assert!((a - b).truncate().length() < 1e-4, "{a:?} {b:?}");
     }
 }

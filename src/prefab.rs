@@ -311,7 +311,8 @@ mod tests {
         let (mut p, _) = Prefab::new(&spawn).unwrap();
         p.pose_now(Some(&rig.main()));
         let far = |a: &Vec<Vec<[f32; 4]>>, b: &Vec<Vec<[f32; 4]>>| a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| Vec3::new(x[0] - y[0], x[1] - y[1], x[2] - y[2]).length()).fold(0.0f32, f32::max);
-        let off = far(&p.points, &rig.points);
+        let skinned = rig.posed.skinned(&rig.model).0;
+        let off = far(&p.points, &skinned);
         println!("following: furthest from the avatar {off:.5} m");
         assert!(off < 1e-3, "it doesn't land on the avatar");
         // Not following: at rest, where the redeem put it (1 m to the side)
@@ -320,9 +321,9 @@ mod tests {
         let (mut r, _) = Prefab::new(&Spawn { follow: false, position: Vec3::ZERO, ..Spawn { glb: PathBuf::from(&avatar), clip: String::new(), position: Vec3::ZERO, scale: 1.0, turn: 0.0, hold: HOLD, follow: false } }).unwrap();
         r.pose_now(None);
         let moved: Vec<f32> = q.points.iter().flatten().zip(r.points.iter().flatten()).map(|(a, b)| a[0] - b[0]).collect();
-        println!("not following: moved {:.3} m to the side, the avatar's pose not copied: {:.3} m off it", moved[0], far(&q.points, &rig.points));
+        println!("not following: moved {:.3} m to the side, the avatar's pose not copied: {:.3} m off it", moved[0], far(&q.points, &skinned));
         assert!(moved.iter().all(|d| (d - 1.0).abs() < 1e-3));
-        assert!(far(&q.points, &rig.points) > 0.5);
+        assert!(far(&q.points, &skinned) > 0.5);
     }
 
     /// THEATER_PUPPET_CONTACTS_GLB: theater-rig's tests/run_contacts.py's GLB

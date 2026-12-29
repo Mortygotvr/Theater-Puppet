@@ -30,7 +30,7 @@ fn init() {
 fn tabs() {
     [
         ["General", "🎯 General"], ["IFacialMocap", "📱 iFacialMocap"], ["MediaPipe", "📷 MediaPipe"], ["SteamVr", "🥽 SteamVR"],
-        ["Telemetry", "📡 VR telemetry"], ["Leap", "🖐 Leap Motion"], ["Controller", "🎮 Controller"], ["Desk", "⌨ Keyboard & mouse"], ["Microphone", "🎤 Microphone"], ["Network", "🌐 Network"],
+        ["Telemetry", "📡 VR telemetry"], ["Leap", "🖐 Leap Motion"], ["Controller", "🎮 Controller"], ["Desk", "⌨ Keyboard & mouse"], ["Microphone", "🎤 Microphone"], ["Discord", "💬 Discord"], ["Network", "🌐 Network"],
         ["Animations", "🎬 Animations"], ["Shaders", "🎨 Shaders"],
     ]
 }
@@ -581,13 +581,16 @@ fn ui(ui) {
                 }
             }
             ui.small("Every Theater Puppet hears it (each source's 🎤 Voice can pick another). (The older \"Puppet Lipsync\" audio filter still works; use one or the other.)");
-            // 💬 Discord: who in a call talks, each avatar set to one of them (its source's 🎤 Voice)
-            ui.separator();
-            ui.strong("💬 Discord voice");
+        },
+        "Discord" => {
+            // 💬 Discord: who in a call talks; each avatar set to one of them
+            // (its source's 🎤 Voice: their Discord user number)
             let d = c.discord;
             let don = ui.checkbox("On: avatars set to a person in a Discord call move as they talk", d.enabled);
             if don != d.enabled { set_cfg(#{ discord: #{ enabled: don } }); }
             ui.small(`Now: ${s.discord_status}`);
+            ui.separator();
+            ui.strong("The voice channel (the room)");
             ui.row();
             ui.label("Voice channel id(s)");
             let shown = if "discord_channels" in this.edits { this.edits.discord_channels } else { d.channels };
@@ -602,23 +605,26 @@ fn ui(ui) {
             }
             ui.end();
             ui.small("In Discord: Settings → Advanced → Developer Mode on, then right-click the voice channel → Copy Channel ID. Several: commas between. The Discord app must be running on this PC.");
+            ui.separator();
+            ui.strong("Who's who");
+            ui.small("Each avatar (a Theater Puppet or a Puppet Character): its source properties → 🎤 Voice → \"💬 Discord: the user number below\", and the person's Discord user number (in Discord: right-click them → Copy User ID).");
+            if s.discord_people.len() > 0 {
+                ui.small("In the call now:");
+                for p in s.discord_people {
+                    ui.small(`   ${p[1]}: ${p[0]}`);
+                }
+            }
+            ui.separator();
+            ui.strong("Their mouths");
             let pairs = [["", "(none: mouths only flap while their person talks)"]];
             for a in this.lists.audio { pairs.push([a, a]); }
             if d.source != "" && !this.lists.audio.contains(d.source) { pairs.push([d.source, `${d.source} (not in OBS now)`]); }
             let v = pick(ui, "Discord's sound", d.source, pairs);
             if v != d.source { set_cfg(#{ discord: #{ source: v } }); }
             ui.small(`Now: ${s.discord_sound_status}`);
-            ui.small("An Application Audio Capture of Discord in OBS. Heard as the microphone above is (its gate, smoothing, vowels, shapes); each avatar's width is its own Voice intensity.");
+            ui.small("An Application Audio Capture of Discord in OBS. Heard as the 🎤 Microphone tab's settings say (gate, smoothing, vowels, shapes); each avatar's width is its own Voice intensity.");
             let tg = pick(ui, "Several talking at once", d.together, [["flap", "Each jaw flaps open and shut"], ["hold", "Each jaw held open"]]);
             if tg != d.together { set_cfg(#{ discord: #{ together: tg } }); }
-            if s.discord_people.len() > 0 {
-                let names = "";
-                for p in s.discord_people {
-                    if names != "" { names += ", "; }
-                    names += p[1];
-                }
-                ui.small(`In the call: ${names}. Pick one in each avatar's source properties → 🎤 Voice.`);
-            }
         },
         "Network" => {
             input_on(ui, c, "network", "Input from another computer (its keyboard, mouse and controller)");

@@ -3,6 +3,19 @@
 What's built but not yet tried live, newest first. Tick it (or tell Claude
 what went wrong) and it comes off the list.
 
+## ⚡ Lighter Puppet (the GPU skins the avatars)
+- [ ] The avatar, its Also draw GLBs and its Characters look and move as
+      before: arms, fingers, hair swinging, the face's shape keys (blinks,
+      mouth, ARKit), the outline, a liquid in a jar.
+- [ ] Supersampling 4 with the Pencil style (or any style with ink lines):
+      the lines are where they were and look as clean. Same with FXAA on.
+- [ ] An Also draw GLB hidden then shown again: it's there and moving, its
+      hair settling from rest.
+- [ ] A Character hidden then shown again, or coming back online: its face
+      keys are right at once.
+- [ ] theater_puppet.log's ⏱ lines: tick well under 1 ms, render a couple
+      of ms at most, for the same scene that took 8 + 9 ms before.
+
 ## 🌍 Long distance: a friend's tracking moves a Puppet Character
 Set up once: put `meeting-point/Code.gs` on Google Drive as described in
 `meeting-point/README.md`, and copy its `/exec` link.
@@ -41,6 +54,13 @@ Set up once: put `meeting-point/Code.gs` on Google Drive as described in
       password on both sides?". ⏹ Stop, then "▶ Connect by itself again".
 - [ ] Filling Streamer 1 brings a Streamer 2 pair.
 
+## 📏 Size
+- [ ] Theater Puppet → 📏 Size at 50% and 200%: the avatar shrinks and grows
+      in the picture with its feet staying on the same spot; its props and
+      colliders go with it, its hands still land on its body.
+- [ ] A Character in it doesn't change size when the Puppet's Size changes;
+      its own 📏 Size grows or shrinks it from its feet, and its place stays.
+
 ## 🎭 Puppet Character
 - [ ] Add a 🎭 Puppet Character and pick a GLB and the Theater Puppet it's
       drawn in: it shows up in that Puppet's picture, under its styles and
@@ -50,14 +70,19 @@ Set up once: put `meeting-point/Code.gs` on Google Drive as described in
       redeem plays on it alone.
 - [ ] Two Characters in one Puppet, then one deleted: no crash, and the
       other stays.
+- [ ] 🙂 Shape keys: after the GLB loads, the open properties fill with a
+      slider per shape key. A slider moves that key live and it stays after
+      OBS restarts. A held mouth key still opens further when its voice talks.
 
 ## 💬 Discord voice
-- [ ] Configuration → 🎤 Microphone → 💬 Discord voice: on, paste the
-      channel id. "Now:" says it's listening, and the people in the call are
-      listed.
-- [ ] Each avatar's 🎤 Voice lists them. Pick a friend: their mouth moves
-      only while they talk. With an Application Audio Capture of Discord as
-      "Discord's sound", it follows their voice with vowels.
+- [ ] Configuration → 💬 Discord tab: tick On and paste the voice channel's
+      id. "Now:" says it's listening, and the people in the call are listed
+      with their user numbers.
+- [ ] An avatar's 🎤 Voice: "💬 Discord: the user number below" and a
+      friend's number (Copy User ID). The box under it says they're in the
+      call. Their mouth moves only while they talk. With an Application Audio
+      Capture of Discord as "Discord's sound", it follows their voice with
+      vowels.
 - [ ] Two talk at once: both jaws flap (or stay open, as set). Nobody
       else's moves.
 - [ ] The first word isn't missed: how quickly Discord says who started.

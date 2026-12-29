@@ -1,6 +1,8 @@
-//! A pose of the avatar's skeleton and the mesh skinned to it, on the CPU
-//! (34k vertices: well under a millisecond). Everything is in the avatar's
-//! own space (glTF: Y up, facing +Z, its left at +X).
+//! A pose of the avatar's skeleton, and its mesh skinned to it: on the GPU
+//! (pose_gpu: the node matrices, and only the vertices shape keys or a liquid
+//! changed; puppet.effect skins them), or on the CPU (skin: the prefabs, the
+//! controller, tests). Everything is in the avatar's own space (glTF: Y up,
+//! facing +Z, its left at +X).
 
 use glam::{Mat4, Quat, Vec3};
 
@@ -105,76 +107,250 @@ pub fn turn_normal(m: &Mat4, normal: Vec3) -> Vec3 {
 /// Every primitive's vertices skinned to `pose` (its world matrices must be
 /// current), as the GPU takes them: [x, y, z, 0]
 pub fn skin(model: &Model, pose: &Pose, morph: &[f32], points: &mut [Vec<[f32; 4]>], normals: &mut [Vec<[f32; 4]>]) {
-    // Each skin's joint matrices
-    let joint_matrices: Vec<Vec<Mat4>> = model
-        .skins
-        .iter()
-        .map(|s| s.joints.iter().zip(&s.inverse_bind).map(|(&j, ib)| pose.world[j] * *ib).collect())
-        .collect();
-    // A liquid's level key (water.rs): how empty, not a shape
+    skin_world(model, &pose.world, morph, points, normals);
+}
+
+/// The same from a pose's node matrices (`world`)
+pub fn skin_world(model: &Model, world: &[Mat4], morph: &[f32], points: &mut [Vec<[f32; 4]>], normals: &mut [Vec<[f32; 4]>]) {
+    let started = std::time::Instant::now();
+    let joints = joint_matrices(model, world);
     let empty_key = model.morph(crate::water::EMPTY_KEY);
-    for (k, prim) in model.primitives.iter().enumerate() {
-        let (out_p, out_n) = (&mut points[k], &mut normals[k]);
-        let water = model.materials.get(prim.material).and_then(|m| m.water);
-        // Its shape keys at work: what they add to its unposed positions
-        let shaped: Option<Vec<Vec3>> = prim.morphs.iter().any(|m| Some(m.name) != empty_key && morph.get(m.name).is_some_and(|w| w.abs() > 1e-4)).then(|| {
-            let mut add = vec![Vec3::ZERO; prim.positions.len()];
-            for m in &prim.morphs {
-                if Some(m.name) == empty_key {
-                    continue;
-                }
-                let w = morph.get(m.name).copied().unwrap_or(0.0);
-                if w.abs() > 1e-4 {
-                    for (i, d) in &m.deltas {
-                        add[*i as usize] += Vec3::from(*d) * w;
-                    }
-                }
+    for k in 0..model.primitives.len() {
+        skin_prim(model, k, &joints, world, morph, empty_key, &mut points[k], &mut normals[k]);
+    }
+    crate::timing::section("skin (CPU)", started.elapsed());
+}
+
+/// Each skin's joint matrices for node matrices `world`
+fn joint_matrices(model: &Model, world: &[Mat4]) -> Vec<Vec<Mat4>> {
+    model.skins.iter().map(|s| s.joints.iter().zip(&s.inverse_bind).map(|(&j, ib)| world[j] * *ib).collect()).collect()
+}
+
+/// Primitive `k`'s own vertices (before its skin or node places them) when
+/// its shape keys or its liquid change them; None: as it was made
+fn own_vertices(model: &Model, k: usize, morph: &[f32], empty_key: Option<usize>) -> Option<(Vec<Vec3>, Vec<Vec3>)> {
+    let prim = &model.primitives[k];
+    let water = model.materials.get(prim.material).and_then(|m| m.water);
+    // Its shape keys at work: what they add to its unposed positions
+    let shaped: Option<Vec<Vec3>> = prim.morphs.iter().any(|m| Some(m.name) != empty_key && morph.get(m.name).is_some_and(|w| w.abs() > 1e-4)).then(|| {
+        let mut add = vec![Vec3::ZERO; prim.positions.len()];
+        for m in &prim.morphs {
+            if Some(m.name) == empty_key {
+                continue;
             }
-            add
-        });
-        let shape = |i: usize| shaped.as_ref().map(|a| a[i]).unwrap_or(Vec3::ZERO);
-        // A liquid: laid onto its level, its waves (its own space, before it's placed)
-        let liquid: Option<(Vec<Vec3>, Vec<Vec3>)> = water.map(|w| {
-            let (own_p, own_n) = match &prim.binding {
-                Binding::Skin { positions, normals, .. } | Binding::Node { positions, normals, .. } => (positions, normals),
-            };
-            let p: Vec<Vec3> = own_p.iter().enumerate().map(|(i, v)| Vec3::from(*v) + shape(i)).collect();
-            let n: Vec<Vec3> = own_n.iter().map(|v| Vec3::from(*v)).collect();
-            let empty = empty_key.and_then(|e| morph.get(e)).copied().unwrap_or(0.0);
-            crate::water::surface(&w, &p, &n, empty, crate::water::now())
-        });
-        let at = |i: usize, own: &[f32; 3]| liquid.as_ref().map_or(Vec3::from(*own) + shape(i), |(p, _)| p[i]);
-        let facing = |i: usize, own: &[f32; 3]| liquid.as_ref().map_or(Vec3::from(*own), |(_, n)| n[i]);
-        match &prim.binding {
-            Binding::Skin { skin, positions, normals, joints, weights } => {
-                let jm = &joint_matrices[*skin];
-                for i in 0..positions.len() {
-                    let mut m = Mat4::ZERO;
-                    for c in 0..4 {
-                        let w = weights[i][c];
-                        if w > 0.0 {
-                            if let Some(j) = jm.get(joints[i][c] as usize) {
-                                m += *j * w;
-                            }
-                        }
-                    }
-                    let p = m.transform_point3(at(i, &positions[i]));
-                    let n = turn_normal(&m, facing(i, &normals[i]));
-                    out_p[i] = [p.x, p.y, p.z, 0.0];
-                    out_n[i] = [n.x, n.y, n.z, 0.0];
-                }
-            }
-            Binding::Node { node, positions, normals } => {
-                let m = pose.world[*node];
-                for i in 0..positions.len() {
-                    let p = m.transform_point3(at(i, &positions[i]));
-                    let n = turn_normal(&m, facing(i, &normals[i]));
-                    out_p[i] = [p.x, p.y, p.z, 0.0];
-                    out_n[i] = [n.x, n.y, n.z, 0.0];
+            let w = morph.get(m.name).copied().unwrap_or(0.0);
+            if w.abs() > 1e-4 {
+                for (i, d) in &m.deltas {
+                    add[*i as usize] += Vec3::from(*d) * w;
                 }
             }
         }
+        add
+    });
+    if shaped.is_none() && water.is_none() {
+        return None;
     }
+    let (own_p, own_n) = match &prim.binding {
+        Binding::Skin { positions, normals, .. } | Binding::Node { positions, normals, .. } => (positions, normals),
+    };
+    let p: Vec<Vec3> = own_p.iter().enumerate().map(|(i, v)| Vec3::from(*v) + shaped.as_ref().map_or(Vec3::ZERO, |a| a[i])).collect();
+    let n: Vec<Vec3> = own_n.iter().map(|v| Vec3::from(*v)).collect();
+    // A liquid: laid onto its level, its waves (its own space, before it's placed)
+    Some(match water {
+        Some(w) => {
+            let empty = empty_key.and_then(|e| morph.get(e)).copied().unwrap_or(0.0);
+            crate::water::surface(&w, &p, &n, empty, crate::water::now())
+        }
+        None => (p, n),
+    })
+}
+
+/// Primitive `k` skinned (`joints`: joint_matrices) into `out_p`, `out_n`
+#[allow(clippy::too_many_arguments)]
+fn skin_prim(model: &Model, k: usize, joints: &[Vec<Mat4>], world: &[Mat4], morph: &[f32], empty_key: Option<usize>, out_p: &mut [[f32; 4]], out_n: &mut [[f32; 4]]) {
+    let prim = &model.primitives[k];
+    let own = own_vertices(model, k, morph, empty_key);
+    let at = |i: usize, made: &[f32; 3]| own.as_ref().map_or(Vec3::from(*made), |(p, _)| p[i]);
+    let facing = |i: usize, made: &[f32; 3]| own.as_ref().map_or(Vec3::from(*made), |(_, n)| n[i]);
+    match &prim.binding {
+        Binding::Skin { skin, positions, normals, joints: js, weights } => {
+            let jm = &joints[*skin];
+            for i in 0..positions.len() {
+                let mut m = Mat4::ZERO;
+                for c in 0..4 {
+                    let w = weights[i][c];
+                    if w > 0.0 {
+                        if let Some(j) = jm.get(js[i][c] as usize) {
+                            m += *j * w;
+                        }
+                    }
+                }
+                let p = m.transform_point3(at(i, &positions[i]));
+                let n = turn_normal(&m, facing(i, &normals[i]));
+                out_p[i] = [p.x, p.y, p.z, 0.0];
+                out_n[i] = [n.x, n.y, n.z, 0.0];
+            }
+        }
+        Binding::Node { node, positions, normals } => {
+            let m = world[*node];
+            for i in 0..positions.len() {
+                let p = m.transform_point3(at(i, &positions[i]));
+                let n = turn_normal(&m, facing(i, &normals[i]));
+                out_p[i] = [p.x, p.y, p.z, 0.0];
+                out_n[i] = [n.x, n.y, n.z, 0.0];
+            }
+        }
+    }
+}
+
+/// The bones one primitive skinned on the GPU may use (puppet.effect's `bones`)
+pub const MAX_BONES: usize = 128;
+
+/// A primitive skinned on the GPU: the bones its vertices use, numbered from
+/// 0 (each one's node and inverse bind matrix), and each vertex's bones (by
+/// those numbers) and weights. A primitive on one node: that node, weight 1
+pub struct Palette {
+    pub nodes: Vec<usize>,
+    pub inverse_bind: Vec<Mat4>,
+    pub joints: Vec<[f32; 4]>,
+    pub weights: Vec<[f32; 4]>,
+}
+
+/// Primitive `k`'s palette; None when it uses more than MAX_BONES bones (it's
+/// skinned on the CPU)
+pub fn palette(model: &Model, k: usize) -> Option<Palette> {
+    let prim = &model.primitives[k];
+    match &prim.binding {
+        Binding::Node { node, positions, .. } => Some(Palette { nodes: vec![*node], inverse_bind: vec![Mat4::IDENTITY], joints: vec![[0.0; 4]; positions.len()], weights: vec![[1.0, 0.0, 0.0, 0.0]; positions.len()] }),
+        Binding::Skin { skin, joints, weights, .. } => {
+            let s = model.skins.get(*skin)?;
+            let mut number: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+            let (mut nodes, mut inverse_bind) = (Vec::new(), Vec::new());
+            let mut out_j = Vec::with_capacity(joints.len());
+            let mut out_w = Vec::with_capacity(joints.len());
+            for (j, w) in joints.iter().zip(weights) {
+                let (mut lj, mut lw) = ([0.0f32; 4], [0.0f32; 4]);
+                for c in 0..4 {
+                    // (A joint the skin hasn't counts for nothing, as on the CPU)
+                    if w[c] > 0.0 && (j[c] as usize) < s.joints.len() {
+                        let next = nodes.len();
+                        let n = *number.entry(j[c]).or_insert_with(|| {
+                            nodes.push(s.joints[j[c] as usize]);
+                            inverse_bind.push(s.inverse_bind[j[c] as usize]);
+                            next
+                        });
+                        lj[c] = n as f32;
+                        lw[c] = w[c];
+                    }
+                }
+                out_j.push(lj);
+                out_w.push(lw);
+            }
+            (nodes.len() <= MAX_BONES).then_some(Palette { nodes, inverse_bind, joints: out_j, weights: out_w })
+        }
+    }
+}
+
+/// A primitive's vertices for the GPU: positions and normals, [x, y, z, 0]
+pub type Vertices = (Vec<[f32; 4]>, Vec<[f32; 4]>);
+
+/// A pose as the GPU draws it (render.rs): the skeleton's node matrices (the
+/// GPU skins with them), and the vertices that changed since it last took
+/// them: a primitive's own (before its bones place them) when its shape keys
+/// or its liquid moved them, or all of it skinned for one with too many bones
+pub struct Posed {
+    pub world: Vec<Mat4>,
+    pub morph: Vec<f32>,
+    pub vertices: Vec<Option<Vertices>>,
+    /// Each primitive's shape key weights as last sent (None: none sent yet)
+    sent: Vec<Option<Vec<f32>>>,
+    /// Each primitive skinned on the CPU (more bones than MAX_BONES)
+    pub cpu: Vec<bool>,
+}
+
+/// What the GPU takes of a Posed for a frame (Posed::frame)
+pub struct PoseFrame {
+    pub world: Vec<Mat4>,
+    /// Over all of it (a Character placed in its Puppet's picture)
+    pub root: Mat4,
+    pub vertices: Vec<Option<Vertices>>,
+}
+
+impl Posed {
+    /// At rest, nothing to send (the GPU's meshes are made as the model is)
+    pub fn new(model: &Model) -> Posed {
+        let n = model.primitives.len();
+        Posed {
+            world: Pose::rest(model).world,
+            morph: vec![0.0; model.morph_names.len()],
+            vertices: vec![None; n],
+            sent: vec![None; n],
+            cpu: (0..n).map(|k| palette(model, k).is_none()).collect(),
+        }
+    }
+
+    /// The pose and the vertices that changed, taken (placed by `root`)
+    pub fn frame(&mut self, root: Mat4) -> PoseFrame {
+        PoseFrame { world: self.world.clone(), root, vertices: self.vertices.iter_mut().map(Option::take).collect() }
+    }
+
+    /// The GPU's meshes made again (as the model is): what's shaped is sent again
+    pub fn resend(&mut self) {
+        self.sent.iter_mut().for_each(|s| *s = None);
+    }
+
+    /// Every primitive skinned on the CPU as last posed (as the GPU draws it)
+    pub fn skinned(&self, model: &Model) -> (Vec<Vec<[f32; 4]>>, Vec<Vec<[f32; 4]>>) {
+        let mut points: Vec<Vec<[f32; 4]>> = model.primitives.iter().map(|p| vec![[0.0; 4]; p.positions.len()]).collect();
+        let mut normals = points.clone();
+        skin_world(model, &self.world, &self.morph, &mut points, &mut normals);
+        (points, normals)
+    }
+}
+
+/// `pose` (its world matrices current) and `morph` into `posed` for the GPU:
+/// the vertices only where shape keys changed or a liquid moves (and all of
+/// a primitive with too many bones)
+pub fn pose_gpu(model: &Model, pose: &Pose, morph: &[f32], posed: &mut Posed) {
+    let started = std::time::Instant::now();
+    posed.world.clone_from(&pose.world);
+    posed.morph.clear();
+    posed.morph.extend_from_slice(morph);
+    let empty_key = model.morph(crate::water::EMPTY_KEY);
+    let mut joints: Option<Vec<Vec<Mat4>>> = None;
+    for (k, prim) in model.primitives.iter().enumerate() {
+        if posed.cpu[k] {
+            let joints = joints.get_or_insert_with(|| joint_matrices(model, &pose.world));
+            let mut v = (vec![[0.0; 4]; prim.positions.len()], vec![[0.0; 4]; prim.positions.len()]);
+            skin_prim(model, k, joints, &pose.world, morph, empty_key, &mut v.0, &mut v.1);
+            posed.vertices[k] = Some(v);
+            continue;
+        }
+        let water = model.materials.get(prim.material).and_then(|m| m.water).is_some();
+        let weights: Vec<f32> = prim.morphs.iter().filter(|m| Some(m.name) != empty_key).map(|m| morph.get(m.name).copied().unwrap_or(0.0)).collect();
+        if !water {
+            match &posed.sent[k] {
+                Some(w) if *w == weights => continue,
+                // As made (the GPU's mesh is): nothing to send
+                None if weights.iter().all(|w| w.abs() <= 1e-4) => {
+                    posed.sent[k] = Some(weights);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        posed.sent[k] = Some(weights);
+        let four = |v: &[Vec3]| v.iter().map(|v| [v.x, v.y, v.z, 0.0]).collect::<Vec<_>>();
+        posed.vertices[k] = Some(match own_vertices(model, k, morph, empty_key) {
+            Some((p, n)) => (four(&p), four(&n)),
+            None => match &prim.binding {
+                Binding::Skin { positions, normals, .. } | Binding::Node { positions, normals, .. } => {
+                    (positions.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect(), normals.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect())
+                }
+            },
+        });
+    }
+    crate::timing::section("pose for the GPU", started.elapsed());
 }
 
 #[cfg(test)]
@@ -210,5 +386,51 @@ mod tests {
         let after = pose.position(hand);
         println!("left hand {before:?} -> {after:?}");
         assert!(after.y < before.y - 0.2 && after.x < before.x);
+    }
+
+    /// The GPU's skinning (puppet.effect: a palette per primitive, the
+    /// cofactors for normals) lands where the CPU's does, in any pose
+    /// (THEATER_PUPPET_GLB=<a Rig export>)
+    #[test]
+    fn the_gpu_skins_as_the_cpu_does() {
+        let Ok(path) = std::env::var("THEATER_PUPPET_GLB") else { return };
+        let model = crate::model::load(std::path::Path::new(&path)).unwrap();
+        let mut pose = Pose::rest(&model);
+        for (name, deg) in [("LeftArm", -60f32), ("RightForeArm", 45.0), ("Head", 20.0), ("Spine1", 10.0)] {
+            if let Some(n) = model.node(name) {
+                pose.rotate_in_world(&model, n, Quat::from_rotation_z(deg.to_radians()) * Quat::from_rotation_x((deg * 0.5).to_radians()));
+                pose.update_world(&model);
+            }
+        }
+        let mut posed = Posed::new(&model);
+        pose_gpu(&model, &pose, &vec![0.0; model.morph_names.len()], &mut posed);
+        let (points, normals) = posed.skinned(&model);
+        // The shader's normal: its cofactors, flipped when mirrored
+        let shader_normal = |m: Mat4, n: Vec3| {
+            let (a0, a1, a2) = (m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate());
+            let r = a1.cross(a2) * n.x + a2.cross(a0) * n.y + a0.cross(a1) * n.z;
+            (if a0.dot(a1.cross(a2)) < 0.0 { -r } else { r }).normalize_or(Vec3::Y)
+        };
+        let (mut worst_p, mut worst_n, mut on_gpu) = (0f32, 0f32, 0);
+        for k in 0..model.primitives.len() {
+            let Some(pal) = palette(&model, k) else { continue };
+            on_gpu += 1;
+            let own = match &model.primitives[k].binding {
+                Binding::Skin { positions, normals, .. } | Binding::Node { positions, normals, .. } => (positions, normals),
+            };
+            let bones: Vec<Mat4> = pal.nodes.iter().zip(&pal.inverse_bind).map(|(&n, ib)| pose.world[n] * *ib).collect();
+            for i in 0..own.0.len() {
+                let mut m = Mat4::ZERO;
+                for c in 0..4 {
+                    m += bones[pal.joints[i][c] as usize] * pal.weights[i][c];
+                }
+                let p = m.transform_point3(Vec3::from(own.0[i]));
+                let n = shader_normal(m, Vec3::from(own.1[i]));
+                worst_p = worst_p.max((p - Vec3::from_slice(&points[k][i][..3])).length());
+                worst_n = worst_n.max((n - Vec3::from_slice(&normals[k][i][..3])).length());
+            }
+        }
+        println!("{on_gpu} of {} primitives on the GPU; furthest apart {worst_p} m, normals {worst_n}", model.primitives.len());
+        assert!(worst_p < 1e-4 && worst_n < 1e-3, "{worst_p} {worst_n}");
     }
 }

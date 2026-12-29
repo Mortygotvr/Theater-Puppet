@@ -12,7 +12,7 @@
 //! avatar has that sound's mouth. Several at once: each of theirs a simple
 //! jaw (flapping or held open, as set). Not talking: shut.
 //!
-//! Set in Puppet Configuration → 🎤 Microphone → Discord (tracking.json's
+//! Set in Puppet Configuration → 💬 Discord (the room; each source's 🎤 Voice: the person's user number) (tracking.json's
 //! `discord`). Runs on its own thread; reconnects when the settings change
 //! or Discord comes back.
 

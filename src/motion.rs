@@ -259,10 +259,16 @@ pub struct Rig {
     /// A friend's microphone's mouth, sent with their tracking (link.rs):
     /// how open, the vowels (its voice "link")
     pub link_mouth: Option<(f32, [f32; 5])>,
+    /// Shape keys held at a weight (a Character's 🙂 Shape keys; morph
+    /// index, weight): under what drives them (the more wins), redeems over
+    pub held: Vec<(usize, f32)>,
     /// The next blink, when no face is tracked (seconds on `time`)
     next_blink: f32,
-    pub points: Vec<Vec<[f32; 4]>>,
-    pub normals: Vec<Vec<[f32; 4]>>,
+    /// Its pose as the GPU draws it (pose.rs: the GPU skins it)
+    pub posed: pose::Posed,
+    /// The layers not shown (0 the avatar, then its GLBs), set before each
+    /// step: they aren't posed for the GPU (nor do their springs move)
+    pub hidden: Vec<bool>,
     /// The avatar's script (avatar_script.rs: the source's "Avatar script")
     pub script: Option<Arc<std::sync::Mutex<crate::avatar_script::Script>>>,
     /// What its script shows this frame: tiles, parts, GLBs (the source draws it)
@@ -341,8 +347,7 @@ impl Rig {
             model.morph_names.len(),
             arkit.iter().flatten().count()
         ));
-        let points = model.primitives.iter().map(|p| vec![[0.0; 4]; p.positions.len()]).collect();
-        let normals = model.primitives.iter().map(|p| vec![[0.0; 4]; p.positions.len()]).collect();
+        let posed = pose::Posed::new(&model);
         let morph = vec![0.0; model.morph_names.len()];
         let trackable = model.nodes.iter().enumerate().filter_map(|(i, n)| Some((i, Taken::of(&n.name)?))).collect();
         Rig {
@@ -374,14 +379,15 @@ impl Rig {
             thumb_lift: 0.0,
             voice: (String::new(), 1.0),
             link_mouth: None,
+            held: Vec::new(),
             next_blink: 2.0,
             script: None,
             look: Default::default(),
             hold_fps: 0.0,
             hold_since: 0.0,
             held_dt: 0.0,
-            points,
-            normals,
+            posed,
+            hidden: Vec::new(),
             dirty: false,
         }
     }
@@ -634,9 +640,17 @@ impl Rig {
         };
         if draw {
             let dt = std::mem::take(&mut self.held_dt).min(0.1);
-            pose::skin(&model, pose, &self.morph, &mut self.points, &mut self.normals);
-            self.dirty = true;
+            let hidden = |layer: usize| self.hidden.get(layer).copied().unwrap_or(false);
+            if !hidden(0) {
+                pose::pose_gpu(&model, pose, &self.morph, &mut self.posed);
+                self.dirty = true;
+            }
             for (i, f) in self.followers.iter_mut().enumerate() {
+                // Hidden: nothing to draw (its springs start again at rest when it shows)
+                if hidden(i + 1) {
+                    f.settled = false;
+                    continue;
+                }
                 let how = self.follow.get(i).cloned().unwrap_or_default();
                 f.follow(&model, &self.rest, &self.pose, &self.morph, &self.face, dt, &motion, &self.overrides, i + 1, &how);
             }
@@ -970,6 +984,12 @@ impl Rig {
         // The avatar's own animations' shape keys
         let model = self.model.clone();
         self.player.apply_shapes(&model, &mut self.morph);
+        // The ones held at a weight (the more wins)
+        for (m, w) in &self.held {
+            if let Some(k) = self.morph.get_mut(*m) {
+                *k = k.max(*w);
+            }
+        }
         // Then the ones driven from outside, over everything
         apply_overrides(&model, &self.overrides, 0, &mut self.morph);
     }
@@ -1057,8 +1077,8 @@ pub struct Follower {
     settled: bool,
     /// Its own clip playing (FollowSettings::clip): which, and how far in
     playing: Option<(usize, f32)>,
-    pub points: Vec<Vec<[f32; 4]>>,
-    pub normals: Vec<Vec<[f32; 4]>>,
+    /// Its pose as the GPU draws it
+    pub posed: pose::Posed,
     pub dirty: bool,
 }
 
@@ -1100,8 +1120,7 @@ impl Follower {
         let springs = Springs::new(&model, &pose);
         Follower {
             arkit,
-            points: model.primitives.iter().map(|p| vec![[0.0; 4]; p.positions.len()]).collect(),
-            normals: model.primitives.iter().map(|p| vec![[0.0; 4]; p.positions.len()]).collect(),
+            posed: pose::Posed::new(&model),
             morph: vec![0.0; model.morph_names.len()],
             rest: pose.clone(),
             pose,
@@ -1203,7 +1222,7 @@ impl Follower {
             model.clips[c].apply_shapes(&mut self.morph, t, 1.0);
         }
         apply_overrides(&model, overrides, layer, &mut self.morph);
-        pose::skin(&model, pose, &self.morph, &mut self.points, &mut self.normals);
+        pose::pose_gpu(&model, pose, &self.morph, &mut self.posed);
         self.dirty = true;
     }
 }
@@ -1248,7 +1267,7 @@ mod tests {
         let Some(mut rig) = rig() else { return };
         let config = tracking::config::Config { smoothing: 0.0, ..Default::default() };
         rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
-        let before = rig.points.clone();
+        let before = rig.posed.skinned(&rig.model).0;
         // The jaw open, fully, for long enough to fade in
         let mut shapes = [0.0; 52];
         shapes[tracking::arkit_index("jawOpen").unwrap()] = 1.0;
@@ -1256,14 +1275,14 @@ mod tests {
         for _ in 0..30 {
             rig.step_with(1.0 / 60.0, still(), &tracked, &config);
         }
-        let moved: usize = before.iter().zip(&rig.points).map(|(a, b)| a.iter().zip(b).filter(|(p, q)| (p[1] - q[1]).abs() > 1e-4).count()).sum();
+        let moved: usize = before.iter().zip(&rig.posed.skinned(&rig.model).0).map(|(a, b)| a.iter().zip(b).filter(|(p, q)| (p[1] - q[1]).abs() > 1e-4).count()).sum();
         println!("jawOpen moves {moved} vertices");
         assert!(moved > 20, "jawOpen moved {moved} vertices");
         // The face is let go: back to rest once it has faded
         for _ in 0..30 {
             rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
         }
-        let back: f32 = before.iter().zip(&rig.points).flat_map(|(a, b)| a.iter().zip(b).map(|(p, q)| (p[1] - q[1]).abs())).fold(0.0, f32::max);
+        let back: f32 = before.iter().zip(&rig.posed.skinned(&rig.model).0).flat_map(|(a, b)| a.iter().zip(b).map(|(p, q)| (p[1] - q[1]).abs())).fold(0.0, f32::max);
         assert!(back < 1e-4, "still open by {back}");
     }
 
@@ -1478,7 +1497,7 @@ mod tests {
         let f = &rig.followers[0];
         assert!((f.pose.position(hand) - rig.pose.position(hand)).length() < 1e-4);
         assert_eq!(f.morph, rig.morph);
-        let most = rig.points.iter().zip(&f.points).flat_map(|(a, b)| a.iter().zip(b).map(|(p, q)| (Vec3::from_slice(&p[..3]) - Vec3::from_slice(&q[..3])).length())).fold(0.0, f32::max);
+        let most = rig.posed.skinned(&rig.model).0.iter().zip(&f.posed.skinned(&f.model).0).flat_map(|(a, b)| a.iter().zip(b).map(|(p, q)| (Vec3::from_slice(&p[..3]) - Vec3::from_slice(&q[..3])).length())).fold(0.0, f32::max);
         assert!(most < 1e-4, "a vertex is {most} off");
 
         // THEATER_PUPPET_EXTRA_GLB: the skeleton with a box held in the right
@@ -1490,12 +1509,12 @@ mod tests {
             rig.step_with(1.0 / 60.0, still_box, &Snapshot::default(), &config);
             let centre = |pts: &Vec<Vec<[f32; 4]>>| pts.iter().flatten().fold(Vec3::ZERO, |a, p| a + Vec3::from_slice(&p[..3])) / pts.iter().map(Vec::len).sum::<usize>() as f32;
             let right = rig.model.node("RightHand").unwrap();
-            let before = centre(&rig.followers[0].points) - rig.pose.position(right);
+            let before = centre(&rig.followers[0].posed.skinned(&rig.followers[0].model).0) - rig.pose.position(right);
             let reach = Snapshot { right_hand: Some(Target { position: Vec3::new(-0.3, rig.skeleton.rest_head().y, 0.35), rotation: Quat::IDENTITY }), ..Default::default() };
             for _ in 0..30 {
                 rig.step_with(1.0 / 60.0, still_box, &reach, &config);
             }
-            let after = centre(&rig.followers[0].points) - rig.pose.position(right);
+            let after = centre(&rig.followers[0].posed.skinned(&rig.followers[0].model).0) - rig.pose.position(right);
             println!("box from the hand: before {before:?}, after the hand moved {after:?}");
             assert!(before.length() < 0.1 && after.length() < 0.1, "the box isn't in the hand");
         }
@@ -1769,8 +1788,8 @@ mod tests {
         for _ in 0..30 {
             rig.step_with(1.0 / 60.0, Motion::default(), &Snapshot::default(), &config);
         }
-        assert!(rig.followers[0].points.iter().flatten().all(|p| p.iter().all(|v| v.is_finite())));
-        assert!(rig.followers[0].points.iter().any(|p| !p.is_empty()));
+        assert!(rig.followers[0].posed.skinned(&rig.followers[0].model).0.iter().flatten().all(|p| p.iter().all(|v| v.is_finite())));
+        assert!(rig.followers[0].posed.skinned(&rig.followers[0].model).0.iter().any(|p| !p.is_empty()));
     }
 
     #[test]
@@ -1873,6 +1892,22 @@ mod tests {
         rig.link_mouth = None;
         rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
         assert_eq!(rig.morph[a], 0.0, "nothing sent: shut");
+    }
+
+    #[test]
+    fn held_shape_keys_stay_and_the_voice_goes_further() {
+        use crate::lipsync::VOICE_LINK;
+        let Some(mut rig) = rig() else { return };
+        let config = tracking::config::Config::default();
+        let a = rig.model.morph("Fcl_MTH_A").expect("a VRoid avatar");
+        rig.held = vec![(a, 0.3)];
+        rig.voice = (VOICE_LINK.into(), 1.0);
+        rig.link_mouth = None;
+        rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
+        assert!((rig.morph[a] - 0.3).abs() < 1e-5, "held: {}", rig.morph[a]);
+        rig.link_mouth = Some((0.8, [1.0, 0.0, 0.0, 0.0, 0.0]));
+        rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
+        assert!((rig.morph[a] - 0.8).abs() < 1e-5, "the voice opens it further: {}", rig.morph[a]);
     }
 
     #[test]

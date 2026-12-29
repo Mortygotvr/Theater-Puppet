@@ -73,6 +73,16 @@ struct State {
     pending: Vec<Pending>,
     /// Spare timer pairs (OBS has no way to free one outside the graphics thread; they're reused)
     spare: Vec<Pending>,
+    /// Parts of the tick and the render, by name (section): their time
+    sections: Vec<(&'static str, Duration)>,
+}
+
+/// Part `name` of a tick or a render took `d` (written with the averages)
+pub fn section(name: &'static str, d: Duration) {
+    with(|s| match s.sections.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, t)) => *t += d,
+        None => s.sections.push((name, d)),
+    });
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -145,6 +155,11 @@ pub fn end_render(started: Option<Instant>) {
             let ms = |d: Duration| d.as_secs_f64() * 1000.0 / s.frames as f64;
             let gpu = if s.gpu_frames > 0 { format!("GPU {:.2} ms", s.gpu_ns / 1e6 / s.gpu_frames as f64) } else { "GPU not measured".into() };
             crate::log(&format!("[Puppet] ⏱ Theater Puppet, per frame ({} frames): tick {:.2} ms, render {:.2} ms (CPU); {gpu}", s.frames, ms(s.tick), ms(s.render)));
+            if !s.sections.is_empty() {
+                let parts: Vec<String> = s.sections.iter().map(|(n, d)| format!("{n} {:.2}", ms(*d))).collect();
+                crate::log(&format!("[Puppet] ⏱    of which (ms per frame): {}", parts.join(", ")));
+                s.sections.clear();
+            }
             s.since = Some(Instant::now());
             s.frames = 0;
             s.tick = Duration::ZERO;

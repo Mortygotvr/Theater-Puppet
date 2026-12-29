@@ -73,6 +73,9 @@ uniform float roughness;
 // Its coat (Blender's Coat, glTF's clearcoat): how much, how rough
 uniform float coat;
 uniform float coat_roughness;
+// The bones the mesh moves with (render.rs: its palette, pose.rs MAX_BONES):
+// each vertex is skinned here, by its bones (TEXCOORD7) and weights (TEXCOORD8)
+uniform float4x4 bones[128];
 // OBS gives a shader's textures slots in the order they're declared; the
 // compiler drops a texture whose value isn't used (a style that doesn't use
 // roughness drops the roughness map) and numbers the rest: then every
@@ -131,7 +134,42 @@ struct VertIn {
 	// Where it is on its bone: at rest, its limbs straight (blocks.rs), and
 	// (w) how far its texture goes on around it, metres
 	float4 grid : TEXCOORD6;
+	// Its bones (in the mesh's palette) and how much each moves it
+	float4 joints : TEXCOORD7;
+	float4 weights : TEXCOORD8;
 };
+
+// The vertex's bones blended by their weights (as pose.rs does on the CPU)
+float4x4 skin_matrix(VertIn v)
+{
+	return bones[(int)(v.joints.x + 0.5)] * v.weights.x
+		+ bones[(int)(v.joints.y + 0.5)] * v.weights.y
+		+ bones[(int)(v.joints.z + 0.5)] * v.weights.z
+		+ bones[(int)(v.joints.w + 0.5)] * v.weights.w;
+}
+
+float3 skin_point(float4x4 m, float3 p)
+{
+	return mul(float4(p, 1.0), m).xyz;
+}
+
+// A normal moved as its surface moves (pose.rs turn_normal): by the inverse
+// transpose, from the matrix's cofactors (a part scaled unevenly keeps its
+// normals square to its surface; mirrored, still the outside)
+float3 skin_normal(float4x4 m, float3 n)
+{
+	float3 a0 = m[0].xyz;
+	float3 a1 = m[1].xyz;
+	float3 a2 = m[2].xyz;
+	float3 c0 = cross(a1, a2);
+	float3 c1 = cross(a2, a0);
+	float3 c2 = cross(a0, a1);
+	float3 r = c0 * n.x + c1 * n.y + c2 * n.z;
+	if (dot(a0, c0) < 0.0)
+		r = -r;
+	float len = length(r);
+	return len > 1e-12 ? r / len : float3(0.0, 1.0, 0.0);
+}
 
 struct VertOut {
 	float4 pos  : POSITION;
@@ -208,10 +246,12 @@ float3 studio(float3 rv, float3 light, float3 light_color, float rough)
 VertOut VSPuppet(VertIn v)
 {
 	VertOut o;
-	o.pos = mul(float4(v.pos.xyz, 1.0), mvp);
+	float4x4 m = skin_matrix(v);
+	float3 p = skin_point(m, v.pos.xyz);
+	o.pos = mul(float4(p, 1.0), mvp);
 	o.uv = v.uv;
-	o.norm = v.norm;
-	o.wpos = v.pos.xyz;
+	o.norm = skin_normal(m, v.norm);
+	o.wpos = p;
 	o.rest = v.rest.xyz;
 	o.grid = v.grid;
 	return o;
@@ -551,17 +591,19 @@ float4 PSPuppet(VertOut v) : TARGET
 VertOut VSOutline(VertIn v)
 {
 	VertOut o;
+	float4x4 m = skin_matrix(v);
+	float3 posed = skin_point(m, v.pos.xyz);
 	float seed = floor(time * outline_boil) * 17.0;
-	float3 q = v.pos.xyz * 45.0;
+	float3 q = posed * 45.0;
 	float wobble = sin(q.x + seed) * sin(q.y * 1.3 + seed * 1.7) * sin(q.z * 0.7 + seed * 2.3);
 	// Thinner and thicker, never gone (a line that pinches to nothing breaks)
 	float width = outline_width * max(0.4, 1.0 + outline_jitter * wobble);
 	// Along the smoothed normal: a hard edge's faces don't split apart
 	float3 push = dot(v.outline_norm.xyz, v.outline_norm.xyz) > 1e-6 ? v.outline_norm.xyz : v.norm;
-	float3 p = v.pos.xyz + normalize(push) * width;
+	float3 p = posed + skin_normal(m, push) * width;
 	o.pos = mul(float4(p, 1.0), mvp);
 	o.uv = v.uv;
-	o.norm = v.norm;
+	o.norm = skin_normal(m, v.norm);
 	o.wpos = p;
 	return o;
 }
@@ -579,14 +621,6 @@ float4 PSOutline(VertOut v) : TARGET
 // in red (0 = nothing there). Each vertex has one channel per part (1 for
 // its own): across a triangle the strongest channel is always one of its
 // corners' parts, never one in between
-struct PartIn {
-	float4 pos : POSITION;
-	float2 uv  : TEXCOORD0;
-	float4 p0  : TEXCOORD1;
-	float4 p1  : TEXCOORD2;
-	float4 p2  : TEXCOORD3;
-};
-
 struct PartOut {
 	float4 pos : POSITION;
 	float2 uv  : TEXCOORD0;
@@ -595,14 +629,14 @@ struct PartOut {
 	float4 p2  : TEXCOORD3;
 };
 
-PartOut VSParts(PartIn v)
+PartOut VSParts(VertIn v)
 {
 	PartOut o;
-	o.pos = mul(float4(v.pos.xyz, 1.0), mvp);
+	o.pos = mul(float4(skin_point(skin_matrix(v), v.pos.xyz), 1.0), mvp);
 	o.uv = v.uv;
-	o.p0 = v.p0;
-	o.p1 = v.p1;
-	o.p2 = v.p2;
+	o.p0 = v.part0;
+	o.p1 = v.part1;
+	o.p2 = v.part2;
 	return o;
 }
 
@@ -645,9 +679,10 @@ struct GOut {
 GOut VSGBuffer(VertIn v)
 {
 	GOut o;
-	o.pos = mul(float4(v.pos.xyz, 1.0), mvp);
+	float4x4 m = skin_matrix(v);
+	o.pos = mul(float4(skin_point(m, v.pos.xyz), 1.0), mvp);
 	o.uv = v.uv;
-	o.norm = v.norm;
+	o.norm = skin_normal(m, v.norm);
 	o.depth = o.pos.w;
 	return o;
 }
@@ -672,9 +707,10 @@ struct DepthOut {
 DepthOut VSDepth(VertIn v)
 {
 	DepthOut o;
-	o.pos = mul(float4(v.pos.xyz, 1.0), mvp);
+	float3 p = skin_point(skin_matrix(v), v.pos.xyz);
+	o.pos = mul(float4(p, 1.0), mvp);
 	o.uv = v.uv;
-	o.depth = -mul(float4(v.pos.xyz, 1.0), view_m).z;
+	o.depth = -mul(float4(p, 1.0), view_m).z;
 	return o;
 }
 

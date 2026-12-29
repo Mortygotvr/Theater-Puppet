@@ -220,6 +220,12 @@ api! {
     gs_effect_set_vec4: fn(Ptr, *const [f32; 4]);
     gs_effect_set_matrix4: fn(Ptr, *const [f32; 16]);
     gs_effect_loop: fn(Ptr, *const c_char) -> bool;
+    gs_effect_get_technique: fn(Ptr, *const c_char) -> Ptr;
+    gs_technique_begin: fn(Ptr) -> usize;
+    gs_technique_begin_pass: fn(Ptr, usize) -> bool;
+    gs_technique_end_pass: fn(Ptr);
+    gs_technique_end: fn(Ptr);
+    gs_effect_update_params: fn(Ptr);
     gs_texrender_create: fn(u32, u32) -> Ptr;
     gs_texrender_destroy: fn(Ptr);
     gs_texrender_reset: fn(Ptr);

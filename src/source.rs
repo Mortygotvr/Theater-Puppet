@@ -149,6 +149,8 @@ fn canvas() -> Option<(u32, u32)> {
     (unsafe { get(&mut info) } && info.base_width > 0 && info.base_height > 0).then_some((info.base_width, info.base_height))
 }
 const S_ZOOM: &CStr = c"zoom";
+/// The avatar's size, % of the GLB's own (from its feet)
+const S_SIZE: &CStr = c"avatar_size";
 const S_CENTRE: &CStr = c"centre";
 pub(crate) const S_YAW: &CStr = c"yaw";
 // "perspective" (the default) or "orthographic"
@@ -176,6 +178,9 @@ const S_SHOW_COLLIDERS: &CStr = c"show_colliders";
 /// Its voice: "" the microphone, "none", "discord:<user id>" (lipsync.rs)
 const S_VOICE: &CStr = c"voice";
 const S_VOICE_INTENSITY: &CStr = c"voice_intensity";
+/// The Voice list's "Discord: the user number below", and that number
+const VOICE_DISCORD_USER: &str = "discord_user";
+const S_DISCORD_USER: &CStr = c"discord_user";
 const S_TRACKED: &CStr = c"tracked";
 /// The controller it holds moved from its place on the chest (metres)
 const S_CONTROLLER_UP: &CStr = c"controller_up";
@@ -449,6 +454,8 @@ struct Puppet {
     /// Its voice (🎤 Voice: "" the microphone, "none", "discord:<id>") and
     /// how wide it opens the mouth
     voice: Mutex<(String, f32)>,
+    /// Its avatar's size (1 as exported: the 📏 Size %)
+    size: Mutex<f32>,
     capsules: Mutex<Vec<(glam::Vec3, glam::Vec3, f32, f32)>>,
     running: Mutex<[Option<Running>; SLOTS]>,
     /// Bumped by each new file, so a slow load that finishes late is dropped
@@ -572,6 +579,7 @@ unsafe extern "C" fn get_character_properties(data: Ptr) -> Ptr {
     unsafe {
         let props = (api.obs_properties_create)();
         (api.obs_properties_add_path)(props, S_FILE.as_ptr(), c"Avatar (GLB from Theater Rig)".as_ptr(), obs::OBS_PATH_FILE, c"glTF avatar (*.glb *.gltf)".as_ptr(), std::ptr::null());
+        (api.obs_properties_add_float_slider)(props, S_SIZE.as_ptr(), c"📏 Size (% of the GLB's own, from its feet)".as_ptr(), 5.0, 500.0, 1.0);
         (api.obs_properties_add_bool)(props, shown_key(0).as_ptr(), c"Show the character".as_ptr());
         (api.obs_properties_add_button2)(props, c"reload".as_ptr(), c"\u{1F504} Reload the GLB (after exporting again)".as_ptr(), reload_glbs, data);
         // 🎭 The Puppet it's drawn in, and where
@@ -614,6 +622,24 @@ unsafe extern "C" fn get_character_properties(data: Ptr) -> Ptr {
         (api.obs_properties_add_float_slider)(pose, S_IDLE.as_ptr(), c"Idle motion".as_ptr(), 0.0, 1.0, 0.01);
         (api.obs_properties_add_bool)(pose, S_SPRINGS.as_ptr(), c"Spring bones (hair, clothes swing)".as_ptr());
         (api.obs_properties_add_group)(props, c"pose_box".as_ptr(), c"🎬 Animation".as_ptr(), obs::OBS_GROUP_NORMAL, pose);
+        // 🙂 Its shape keys, held at a weight (adjustments the model wants)
+        let shapes = (api.obs_properties_create)();
+        let names: Vec<String> = if data.is_null() { Vec::new() } else { (&*(data as *const Puppet)).rig.lock().unwrap().as_ref().map(|r| r.model.morph_names.clone()).unwrap_or_default() };
+        if names.is_empty() {
+            (api.obs_properties_add_text)(shapes, c"shapes_none".as_ptr(), c"(No shape keys: no GLB loaded yet, or it has none.)".as_ptr(), obs::OBS_TEXT_INFO);
+        } else {
+            (api.obs_properties_add_text)(
+                shapes,
+                c"shapes_info".as_ptr(),
+                c"Each held at its weight, all the time. Its voice, animations and blinks still move it further; redeems go over it.".as_ptr(),
+                obs::OBS_TEXT_INFO,
+            );
+        }
+        for name in &names {
+            let label = cstring(name);
+            (api.obs_properties_add_float_slider)(shapes, held_key(name).as_ptr(), label.as_ptr(), 0.0, 1.0, 0.01);
+        }
+        (api.obs_properties_add_group)(props, c"shapes_box".as_ptr(), c"🙂 Shape keys".as_ptr(), obs::OBS_GROUP_NORMAL, shapes);
         add_voice_box(props, data);
         (api.obs_properties_add_bool)(props, S_ONLY_ONLINE.as_ptr(), c"Only while its person is online (in the Discord call, or connected by 🌍 below)".as_ptr());
         add_link_box(props, data, true);
@@ -641,24 +667,40 @@ unsafe fn add_voice_box(props: Ptr, data: Ptr) {
             let link = cstring(crate::lipsync::VOICE_LINK);
             (api.obs_property_list_add_string)(list, c"🌍 Their own microphone (sent with their tracking: 🌍 Moved by a friend)".as_ptr(), link.as_ptr());
         }
-        let voice_now = if data.is_null() { String::new() } else { (&*(data as *const Puppet)).voice.lock().unwrap().0.clone() };
-        let people = crate::discord::people();
-        for (id, name) in &people {
-            let value = cstring(&format!("{}{id}", crate::lipsync::VOICE_DISCORD));
-            let label = cstring(&format!("💬 Discord: {name}"));
-            (api.obs_property_list_add_string)(list, label.as_ptr(), value.as_ptr());
+        // A person in the Discord call: their user number, typed below
+        let discord = cstring(VOICE_DISCORD_USER);
+        (api.obs_property_list_add_string)(list, c"💬 Discord: the user number below".as_ptr(), discord.as_ptr());
+        // (One picked by name before the number box: kept as it was)
+        if !data.is_null() {
+            let puppet = &*(data as *const Puppet);
+            let settings = (api.obs_source_get_settings)(puppet.source);
+            let picked = get_string(settings, S_VOICE);
+            (api.obs_data_release)(settings);
+            if let Some(id) = picked.strip_prefix(crate::lipsync::VOICE_DISCORD) {
+                let value = cstring(&picked);
+                let label = cstring(&format!("💬 Discord: user {id} (picked before)"));
+                (api.obs_property_list_add_string)(list, label.as_ptr(), value.as_ptr());
+            }
         }
-        // The one picked before, its person not in the call now: kept
-        if let Some(id) = voice_now.strip_prefix(crate::lipsync::VOICE_DISCORD).filter(|id| !people.iter().any(|(p, _)| p == id)) {
-            let value = cstring(&voice_now);
-            let label = cstring(&format!("💬 Discord: {id} (not in the call now)"));
-            (api.obs_property_list_add_string)(list, label.as_ptr(), value.as_ptr());
+        (api.obs_properties_add_text)(voice, S_DISCORD_USER.as_ptr(), c"Discord user number (in Discord: right-click them → Copy User ID)".as_ptr(), obs::OBS_TEXT_DEFAULT);
+        // Whether that person is in the call now, by name
+        if !data.is_null() {
+            let voice_now = (&*(data as *const Puppet)).voice.lock().unwrap().0.clone();
+            if let Some(id) = voice_now.strip_prefix(crate::lipsync::VOICE_DISCORD) {
+                let line = match crate::discord::people().into_iter().find(|(p, _)| p == id) {
+                    Some((_, name)) => format!("💬 {name}: in the call"),
+                    None if crate::discord::settings().enabled => "💬 Not in the call now (or Discord's channel not listened to yet)".to_string(),
+                    None => "💬 Discord is off: Puppet Configuration → 💬 Discord".to_string(),
+                };
+                let line = cstring(&line);
+                (api.obs_properties_add_text)(voice, c"discord_who".as_ptr(), line.as_ptr(), obs::OBS_TEXT_INFO);
+            }
         }
         (api.obs_properties_add_float_slider)(voice, S_VOICE_INTENSITY.as_ptr(), c"Voice intensity (how wide it opens the mouth)".as_ptr(), 0.0, 3.0, 0.05);
         (api.obs_properties_add_text)(
             voice,
             c"voice_info".as_ptr(),
-            c"Discord: turn it on in Puppet Configuration → Microphone → Discord; the people in its call are listed here (open these properties again once they've joined). Talking alone: their avatar's mouth follows the Discord sound. Several at once: each of theirs a simple jaw.".as_ptr(),
+            c"Discord: the room (voice channel) is set in Puppet Configuration → 💬 Discord, which also lists who's in the call with their numbers. Talking alone: their avatar's mouth follows the Discord sound. Several at once: each of theirs a simple jaw.".as_ptr(),
             obs::OBS_TEXT_INFO,
         );
         (api.obs_properties_add_group)(props, c"voice_box".as_ptr(), c"🎤 Voice".as_ptr(), obs::OBS_GROUP_NORMAL, voice);
@@ -918,8 +960,10 @@ struct CharacterDraw {
     model: Arc<Model>,
     shows: f32,
     colors: HashMap<u32, crate::colorfx::Look>,
-    points: Vec<Vec<[f32; 4]>>,
-    normals: Vec<Vec<[f32; 4]>>,
+    /// Its pose, placed in the Puppet's picture (the GPU skins it)
+    frame: crate::pose::PoseFrame,
+    /// Its Puppet (a Character): told when its meshes are made again
+    puppet: usize,
 }
 
 /// The Characters drawn in `host`, posed and placed (from its avatar's feet)
@@ -941,24 +985,49 @@ fn characters_of(host: &Puppet) -> Vec<CharacterDraw> {
                 continue;
             }
         }
-        let rig = c.rig.lock().unwrap();
-        let Some(rig) = rig.as_ref() else { continue };
+        let mut rig = c.rig.lock().unwrap();
+        let Some(rig) = rig.as_mut() else { continue };
         let shows = c.remote.lock().unwrap().fade.first().copied().unwrap_or(1.0);
         // (its turn is its rig's own, as a Puppet's; here only moved)
         let (at, _) = *c.spot.lock().unwrap();
         let at = at + crate::place::offset(c.source).position;
-        let points = rig.points.iter().map(|pts| pts.iter().map(|q| [q[0] + at.x, q[1] + at.y, q[2] + at.z, q[3]]).collect()).collect();
+        // Its own size from its feet, and the Puppet's undone (the Puppet's
+        // picture grows all in it): its size and place stay its own
+        let (own, host_size) = (*c.size.lock().unwrap(), host.size.lock().unwrap().max(0.01));
+        // (each point: (p * own + at) / host_size)
+        let root = glam::Mat4::from_scale(glam::Vec3::splat(1.0 / host_size)) * glam::Mat4::from_translation(at) * glam::Mat4::from_scale(glam::Vec3::splat(own));
+        let frame = rig.posed.frame(root);
         out.push(CharacterDraw {
             id: character_id(p),
             key: format!("character:{:x}", Arc::as_ptr(&rig.model) as usize),
             model: rig.model.clone(),
             shows,
             colors: c.colors_shown.lock().unwrap().clone(),
-            points,
-            normals: rig.normals.clone(),
+            frame,
+            puppet: p,
         });
     }
     out
+}
+
+/// A Character's held shape key's setting (🙂 Shape keys)
+fn held_key(name: &str) -> CString {
+    cstring(&format!("shape_held:{name}"))
+}
+
+/// A Character's 🙂 Shape keys from its settings onto its rig (those above 0)
+fn hold_shapes(rig: &mut Rig, settings: Ptr) {
+    let api = obs::api();
+    rig.held = rig
+        .model
+        .morph_names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let w = unsafe { (api.obs_data_get_double)(settings, held_key(n).as_ptr()) } as f32;
+            (w > 0.0).then_some((i, w.min(1.0)))
+        })
+        .collect();
 }
 
 fn cstring(s: &str) -> CString {
@@ -993,6 +1062,7 @@ unsafe extern "C" fn get_defaults(settings: Ptr) {
         (api.obs_data_set_default_string)(settings, S_AA.as_ptr(), c"1".as_ptr());
         (api.obs_data_set_default_string)(settings, S_AA_METHOD.as_ptr(), c"off".as_ptr());
         (api.obs_data_set_default_double)(settings, S_ZOOM.as_ptr(), 1.0);
+        (api.obs_data_set_default_double)(settings, S_SIZE.as_ptr(), 100.0);
         for (key, .., first) in REFLECTION_DRAWN {
             (api.obs_data_set_default_double)(settings, key.as_ptr(), first);
         }
@@ -1289,6 +1359,7 @@ unsafe extern "C" fn get_properties(data: Ptr) -> Ptr {
     unsafe {
         let props = (api.obs_properties_create)();
         (api.obs_properties_add_path)(props, S_FILE.as_ptr(), c"Avatar (GLB from Theater Rig)".as_ptr(), obs::OBS_PATH_FILE, c"glTF avatar (*.glb *.gltf)".as_ptr(), std::ptr::null());
+        (api.obs_properties_add_float_slider)(props, S_SIZE.as_ptr(), c"📏 Size (% of the GLB's own, from its feet)".as_ptr(), 5.0, 500.0, 1.0);
         // Its script: how it moves and changes, over the tracking (avatar_script.rs)
         (api.obs_properties_add_path)(props, S_SCRIPT.as_ptr(), c"Avatar script (Rhai: its shapes, its movement…)".as_ptr(), obs::OBS_PATH_FILE, c"Rhai script (*.rhai)".as_ptr(), std::ptr::null());
         if !data.is_null() {
@@ -1669,6 +1740,7 @@ unsafe fn make(settings: Ptr, source: Ptr, character: bool) -> Ptr {
         colors_shown: Mutex::new(HashMap::new()),
         show_colliders: std::sync::atomic::AtomicBool::new(false),
         voice: Mutex::new((String::new(), 1.0)),
+        size: Mutex::new(1.0),
         capsules: Mutex::new(Vec::new()),
         width: AtomicU32::new(1080),
         height: AtomicU32::new(1080),
@@ -1846,12 +1918,17 @@ unsafe extern "C" fn update(data: Ptr, settings: Ptr) {
             own_assign: crate::tracking::config::OwnAssign(crate::tracking::Part::ALL.map(|p| crate::tracking::config::pick_from(&get_string(settings, &cstring(&crate::tracking::config::OwnAssign::key(p)))))),
         };
     }
+    // Its size
+    *puppet.size.lock().unwrap() = (unsafe { (api.obs_data_get_double)(settings, S_SIZE.as_ptr()) } as f32 / 100.0).max(0.01);
     // A Character: no tracking (its animation only), and where it's drawn
     if puppet.character {
         puppet.motion.lock().unwrap().tracked = false;
         *puppet.draw_in.lock().unwrap() = get_string(settings, S_DRAW_IN);
         *puppet.spot.lock().unwrap() = (glam::Vec3::from_array(S_SPOT.map(|k| unsafe { (api.obs_data_get_double)(settings, k.as_ptr()) } as f32)), unsafe { (api.obs_data_get_double)(settings, S_SPOT_TURN.as_ptr()) } as f32);
         puppet.only_online.store(unsafe { (api.obs_data_get_bool)(settings, S_ONLY_ONLINE.as_ptr()) }, Ordering::Relaxed);
+        if let Some(rig) = puppet.rig.lock().unwrap().as_mut() {
+            hold_shapes(rig, settings);
+        }
     }
     // Its own tracking picks: MediaPipe tracks what any Puppet wants from it
     let own = puppet.motion.lock().unwrap().own_assign;
@@ -1862,7 +1939,15 @@ unsafe extern "C" fn update(data: Ptr, settings: Ptr) {
         }
     }
     puppet.show_colliders.store(unsafe { (api.obs_data_get_bool)(settings, S_SHOW_COLLIDERS.as_ptr()) }, Ordering::Relaxed);
-    *puppet.voice.lock().unwrap() = (get_string(settings, S_VOICE), unsafe { (api.obs_data_get_double)(settings, S_VOICE_INTENSITY.as_ptr()) } as f32);
+    // Its voice: "Discord: the user number below" is that person ("discord:<number>")
+    let voice = match get_string(settings, S_VOICE) {
+        v if v == VOICE_DISCORD_USER => {
+            let number: String = get_string(settings, S_DISCORD_USER).chars().filter(char::is_ascii_digit).collect();
+            if number.is_empty() { crate::lipsync::VOICE_NONE.to_string() } else { format!("{}{number}", crate::lipsync::VOICE_DISCORD) }
+        }
+        v => v,
+    };
+    *puppet.voice.lock().unwrap() = (voice, unsafe { (api.obs_data_get_double)(settings, S_VOICE_INTENSITY.as_ptr()) } as f32);
     // 🌍 The IP notice holds for the meeting point it was agreed to: ticked,
     // that one's kept; another link given since, it's asked again
     {
@@ -2367,7 +2452,15 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
         if let Some((generation, result)) = puppet.loaded.lock().unwrap().take() {
             if generation == puppet.generation.load(Ordering::SeqCst) {
                 match result {
-                    Ok(m) => *puppet.rig.lock().unwrap() = Some(Rig::new(Arc::new(m))),
+                    Ok(m) => {
+                        let mut rig = Rig::new(Arc::new(m));
+                        let settings = unsafe { (obs::api().obs_source_get_settings)(puppet.source) };
+                        hold_shapes(&mut rig, settings);
+                        unsafe { (obs::api().obs_data_release)(settings) };
+                        *puppet.rig.lock().unwrap() = Some(rig);
+                        // Its open properties shown again: its shape keys
+                        unsafe { (obs::api().obs_source_update_properties)(puppet.source) };
+                    }
                     Err(e) => crate::log(&format!("[Puppet] ⚠️ {e}")),
                 }
                 let mut r = puppet.remote.lock().unwrap();
@@ -2450,6 +2543,12 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
             rig.follow = puppet.extras.lock().unwrap().iter().map(|(slot, _)| follow.iter().find(|(s, _)| s == slot).map(|(_, f)| f.clone()).unwrap_or_default()).collect();
         }
         puppet.remote.lock().unwrap().step_fade(dt);
+        // The layers not shown (faded out, or the avatar script's `show` 0): not posed
+        {
+            let fade = puppet.remote.lock().unwrap().fade.clone();
+            let n = fade.len().max(rig.followers.len() + 1);
+            rig.hidden = (0..n).map(|l| fade.get(l).copied().unwrap_or(1.0) <= 0.0 || rig.look.layers.iter().any(|&(k, v)| k == l && v <= 0.0)).collect();
+        }
         rig.voice = puppet.voice.lock().unwrap().clone();
         // 🌍 A Character moved by a friend: their tracking (their height,
         // their mirror, the controller or desk their Arms are on); else its animation
@@ -2661,13 +2760,20 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
     // The GLB prefabs: their meshes (a new one's made, a gone one's freed), posed
     if let Some(g) = gpu.as_mut() {
         let mut prefabs = puppet.prefabs.lock().unwrap();
-        let mut now: Vec<(u64, String, Arc<Model>, f32)> = prefabs.iter().map(|p| (p.id, p.key.clone(), p.model.clone(), p.fade)).collect();
-        // The Puppet Characters drawn in it: as prefabs, posed by themselves
+        let mut now: Vec<(u64, String, Arc<Model>, f32, bool)> = prefabs.iter().map(|p| (p.id, p.key.clone(), p.model.clone(), p.fade, false)).collect();
+        // The Puppet Characters drawn in it: as prefabs, posed by themselves (on the GPU)
         let characters = characters_of(puppet);
-        now.extend(characters.iter().map(|c| (c.id, c.key.clone(), c.model.clone(), c.shows)));
+        now.extend(characters.iter().map(|c| (c.id, c.key.clone(), c.model.clone(), c.shows, true)));
         let mut planes = puppet.planes.lock().unwrap();
-        now.extend(planes.iter().map(|p| (p.id, p.key.clone(), p.model.clone(), p.fade)));
-        g.sync_prefabs(&now);
+        now.extend(planes.iter().map(|p| (p.id, p.key.clone(), p.model.clone(), p.fade, false)));
+        let made = g.sync_prefabs(&now);
+        // A Character's meshes made again (as its model is): its shape keys sent again
+        for c in characters.iter().filter(|c| made.contains(&c.id)) {
+            let character = unsafe { &*(c.puppet as *const Puppet) };
+            if let Some(rig) = character.rig.lock().unwrap().as_mut() {
+                rig.posed.resend();
+            }
+        }
         for p in prefabs.iter_mut().filter(|p| p.dirty) {
             g.update_prefab(p.id, &p.points, &p.normals);
             p.dirty = false;
@@ -2677,9 +2783,10 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
             p.dirty = false;
         }
         for c in &characters {
-            g.update_prefab(c.id, &c.points, &c.normals);
+            g.update_prefab_pose(c.id, &c.frame);
         }
         *g.own_colors.lock().unwrap() = characters.into_iter().map(|c| (c.id, c.colors)).collect();
+        *g.size.lock().unwrap() = *puppet.size.lock().unwrap();
     }
     let Some(g) = gpu.as_ref() else { return };
     let timing = crate::timing::begin_render();
@@ -2690,12 +2797,12 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
     // This frame's pose
     if let Some(rig) = puppet.rig.lock().unwrap().as_mut() {
         if rig.dirty {
-            g.update_vertices(0, &rig.points, &rig.normals);
+            g.update_pose(0, &rig.posed.frame(glam::Mat4::IDENTITY));
             rig.dirty = false;
         }
         for (i, f) in rig.followers.iter_mut().enumerate() {
             if f.dirty {
-                g.update_vertices(i + 1, &f.points, &f.normals);
+                g.update_pose(i + 1, &f.posed.frame(glam::Mat4::IDENTITY));
                 f.dirty = false;
             }
         }
@@ -2777,7 +2884,9 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
                 texture.map(|texture| crate::render::Reflection { texture, strength: r.strength, flat: r.flat, turn: r.turn.to_radians(), mode: r.mode as f32, drawn: r.drawn })
             })
             .flatten();
+        let drawing = std::time::Instant::now();
         g.draw(width, height, puppet.aa.load(Ordering::Relaxed), *puppet.aa_method.lock().unwrap(), view, s, &frame, &filters, reflection);
+        crate::timing::section("drawing", drawing.elapsed());
         // Its points and depth, for Scene's 2D effects (points.rs)
         {
             let bones = puppet.bones.lock().unwrap().clone();
