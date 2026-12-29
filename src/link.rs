@@ -524,18 +524,38 @@ struct Session {
     /// The friend's latest frame and when (a Character's)
     frame: Arc<Mutex<Option<(Frame, Instant)>>>,
     connected: Arc<AtomicBool>,
+    /// What one connecting by itself was started with ("" one from a code)
+    params: String,
 }
 
 impl Session {
     fn new(status: &str) -> Session {
-        Session { stop: Arc::new(AtomicBool::new(false)), status: Arc::new(Mutex::new(status.into())), frame: Arc::new(Mutex::new(None)), connected: Arc::new(AtomicBool::new(false)) }
+        Session { stop: Arc::new(AtomicBool::new(false)), status: Arc::new(Mutex::new(status.into())), frame: Arc::new(Mutex::new(None)), connected: Arc::new(AtomicBool::new(false)), params: String::new() }
+    }
+}
+
+/// One streamer the friend sends to: by a join code (its name the code), or
+/// by itself ("auto:<their Discord id>", from the Puppet source `owner`)
+struct Join {
+    name: String,
+    owner: usize,
+    session: Session,
+}
+
+impl Join {
+    /// As shown: the code, or the streamer's Discord name
+    fn label(&self) -> String {
+        match self.name.strip_prefix("auto:") {
+            Some(id) => crate::discord::name(id).unwrap_or_else(|| id.to_string()),
+            None => self.name.clone(),
+        }
     }
 }
 
 /// Each Character's session (by its source), and the friend's: one per
 /// streamer they send to (by the join code, without the address: never shown)
 static HOSTS: Mutex<Option<HashMap<usize, Session>>> = Mutex::new(None);
-static JOINS: Mutex<Vec<(String, Session)>> = Mutex::new(Vec::new());
+static JOINS: Mutex<Vec<Join>> = Mutex::new(Vec::new());
 /// How many streamers one Puppet sends to at once
 pub const MAX_JOINS: usize = 8;
 
@@ -605,17 +625,17 @@ pub fn join_start(url: String, code: String) -> Result<(), String> {
     let (stop, status, connected) = (session.stop.clone(), session.status.clone(), session.connected.clone());
     {
         let mut joins = JOINS.lock().unwrap();
-        joins.retain(|(n, s)| {
-            let keep = *n != name && !s.stop.load(Ordering::SeqCst);
+        joins.retain(|j| {
+            let keep = j.name != name && !j.session.stop.load(Ordering::SeqCst);
             if !keep {
-                s.stop.store(true, Ordering::SeqCst);
+                j.session.stop.store(true, Ordering::SeqCst);
             }
             keep
         });
         if joins.len() >= MAX_JOINS {
             return Err(format!("already sending to {MAX_JOINS} streamers: stop first"));
         }
-        joins.push((name, session));
+        joins.push(Join { name, owner: 0, session });
     }
     let ended = stop.clone();
     thread::Builder::new()
@@ -634,8 +654,8 @@ pub fn join_start(url: String, code: String) -> Result<(), String> {
 
 /// Every streamer this Puppet sends to: stopped
 pub fn join_stop() {
-    for (_, s) in JOINS.lock().unwrap().drain(..) {
-        s.stop.store(true, Ordering::SeqCst);
+    for j in JOINS.lock().unwrap().drain(..) {
+        j.session.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -645,14 +665,14 @@ pub fn join_status() -> String {
     let joins = JOINS.lock().unwrap();
     match joins.as_slice() {
         [] => String::new(),
-        [(_, s)] => s.status.lock().unwrap().clone(),
-        all => all.iter().map(|(n, s)| format!("{n}: {}", s.status.lock().unwrap())).collect::<Vec<_>>().join("\n"),
+        [j] => j.session.status.lock().unwrap().clone(),
+        all => all.iter().map(|j| format!("{}: {}", j.label(), j.session.status.lock().unwrap())).collect::<Vec<_>>().join("\n"),
     }
 }
 
 /// How many streamers it's sending to now
 pub fn join_connected() -> usize {
-    JOINS.lock().unwrap().iter().filter(|(_, s)| s.connected.load(Ordering::SeqCst)).count()
+    JOINS.lock().unwrap().iter().filter(|j| j.session.connected.load(Ordering::SeqCst)).count()
 }
 
 /// OBS unloading the plugin: every session told to stop
@@ -662,6 +682,302 @@ pub fn stop_all() {
         for (_, s) in m.drain() {
             s.stop.store(true, Ordering::SeqCst);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// By Discord and a password: no code. A Character names its friend's Discord
+// id, the friend names the streamer's, both the same password; each side
+// waits at the meeting point (every ROOM_EVERY) only while the other is in
+// the Discord call Puppet listens to, and connects again by itself after a
+// drop. The meeting point knows them by a room made from the ids and the
+// password, stretched: it never sees either, and can't make the session's
+// token (from a secret it never sees, and both sides' nonces)
+
+/// How often a side waiting asks the meeting point (it runs on its owner's
+/// free Google allowance)
+const ROOM_EVERY: Duration = Duration::from_secs(10);
+/// The shortest password
+pub const MIN_PASSWORD: usize = 8;
+const OLD_MEETING_POINT: &str = "this meeting point is older than this Puppet: its owner deploys meeting-point/Code.gs again (Deploy → Manage deployments → Edit → New version)";
+
+fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key");
+    m.update(data);
+    m.finalize().into_bytes().into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The streamer's and friend's Discord ids and their password made into
+/// (the room the meeting point knows them by, the secret it never sees)
+fn room_keys(streamer: &str, friend: &str, password: &str) -> (String, [u8; 32]) {
+    use sha2::{Digest, Sha256};
+    let mut base: [u8; 32] = Sha256::digest(format!("theater-puppet-room-v1\0{streamer}\0{friend}\0{password}")).into();
+    // (Stretched: a password can't be tried fast against a room)
+    for _ in 0..100_000 {
+        base = Sha256::digest(base).into();
+    }
+    (hex(&hmac(&base, b"room")), hmac(&base, b"secret"))
+}
+
+/// A session's token: from the secret and both sides' nonces
+fn room_token(secret: &[u8; 32], host_nonce: &str, friend_nonce: &str) -> u64 {
+    let h = hmac(secret, format!("token\0{host_nonce}\0{friend_nonce}").as_bytes());
+    u64::from_le_bytes(h[..8].try_into().unwrap())
+}
+
+fn nonce() -> String {
+    format!("{:016x}", random_u64())
+}
+
+/// Sleeps `d`, or less when stopped: whether it was
+fn stopped_during(stop: &AtomicBool, d: Duration) -> bool {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    stop.load(Ordering::SeqCst)
+}
+
+/// Waits until Discord says who this PC is and `other` is in the call: (our
+/// id, their name); None when stopped
+fn wait_for_call(other: &str, stop: &AtomicBool, status: &Mutex<String>) -> Option<(String, String)> {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        let name = crate::discord::name(other).unwrap_or_else(|| format!("Discord user {other}"));
+        match crate::discord::me() {
+            None => set(status, "waiting for Discord: turn on 💬 Discord voice in Puppet Configuration with your call's channel id (and keep the Discord app open)"),
+            Some(_) if !crate::discord::online(other) => set(status, format!("waiting for {name} to join your Discord call")),
+            Some(me) => return Some((me, name)),
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The meeting point's answer for a room: the other side's (address, its
+/// own network's, nonce), asked every ROOM_EVERY while `other` is in the
+/// call. None: they left, or stopped
+fn room_wait(url: &str, action: &str, params: &[(&str, &str)], other: &str, stop: &AtomicBool, status: &Mutex<String>, waiting: &str) -> Result<Option<(String, String, String)>, String> {
+    let (addr, local, their_nonce) = if action == "room_host" { ("friend", "friend_local", "friend_nonce") } else { ("host", "host_local", "host_nonce") };
+    let mut last = Instant::now() - ROOM_EVERY;
+    loop {
+        if stop.load(Ordering::SeqCst) || !crate::discord::online(other) {
+            return Ok(None);
+        }
+        if last.elapsed() >= ROOM_EVERY {
+            last = Instant::now();
+            match ask(url, action, params) {
+                Ok(v) => {
+                    let a = v[addr].as_str().unwrap_or("");
+                    if !a.is_empty() {
+                        let get = |k: &str| v[k].as_str().unwrap_or("").to_string();
+                        return Ok(Some((a.to_string(), get(local), get(their_nonce))));
+                    }
+                    set(status, waiting);
+                }
+                Err(e) if e.contains("unknown action") => return Err(OLD_MEETING_POINT.into()),
+                // (Their Puppet isn't there yet)
+                Err(e) if e.contains("not there") => set(status, waiting),
+                Err(e) => set(status, format!("⚠️ {e} (trying again)")),
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A Character's side: waits for its friend while they're in the call,
+/// connects, and again after a drop, until stopped
+fn room_host_run(url: &str, friend: &str, password: &str, stop: &AtomicBool, status: &Mutex<String>, frame: &Mutex<Option<(Frame, Instant)>>, connected: &AtomicBool) -> Result<(), String> {
+    let mut keys: Option<(String, String, [u8; 32])> = None;
+    loop {
+        let Some((me, name)) = wait_for_call(friend, stop, status) else { return Ok(()) };
+        if keys.as_ref().is_none_or(|(m, ..)| *m != me) {
+            let (room, secret) = room_keys(&me, friend, password);
+            keys = Some((me.clone(), room, secret));
+        }
+        let (_, room, secret) = keys.clone().unwrap();
+        let socket = bind(0).map_err(|e| e.to_string())?;
+        set(status, "asking where this PC is on the internet…");
+        let (public, local) = match where_we_are(&socket) {
+            Ok(a) => a,
+            Err(e) => {
+                set(status, format!("⚠️ {e}"));
+                if stopped_during(stop, ROOM_EVERY) {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        let mine = nonce();
+        let waiting = format!("{name} is in your call: waiting for their Puppet (the same password on both sides?)");
+        set(status, waiting.as_str());
+        let found = room_wait(url, "room_host", &[("room", &room), ("addr", &public), ("local", &local), ("nonce", &mine)], friend, stop, status, &waiting)?;
+        let Some((f, f_local, f_nonce)) = found else {
+            let _ = ask(url, "room_done", &[("room", &room), ("nonce", &mine)]);
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            continue;
+        };
+        let token = room_token(&secret, &mine, &f_nonce);
+        let reached = punch(&socket, token, &addresses(&[&f, &f_local]), stop, status, Duration::from_secs(30));
+        let _ = ask(url, "room_done", &[("room", &room), ("nonce", &mine)]);
+        match reached {
+            Ok(addr) => {
+                connected.store(true, Ordering::SeqCst);
+                set(status, format!("✅ connected: {name}'s tracking moves this character"));
+                let lost = receive(&socket, token, addr, stop, status, frame).is_err();
+                connected.store(false, Ordering::SeqCst);
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if lost {
+                    set(status, format!("lost {name}: connecting again while they're in your call"));
+                }
+            }
+            Err(_) if stop.load(Ordering::SeqCst) => return Ok(()),
+            Err(e) => set(status, format!("⚠️ {e}")),
+        }
+        if stopped_during(stop, Duration::from_secs(3)) {
+            return Ok(());
+        }
+    }
+}
+
+/// The friend's side: waits for the streamer while they're in the call,
+/// connects and sends, and again after a drop, until stopped
+fn room_join_run(url: &str, streamer: &str, password: &str, stop: &AtomicBool, status: &Mutex<String>, connected: &AtomicBool) -> Result<(), String> {
+    let mut keys: Option<(String, String, [u8; 32])> = None;
+    loop {
+        let Some((me, name)) = wait_for_call(streamer, stop, status) else { return Ok(()) };
+        if keys.as_ref().is_none_or(|(m, ..)| *m != me) {
+            let (room, secret) = room_keys(streamer, &me, password);
+            keys = Some((me.clone(), room, secret));
+        }
+        let (_, room, secret) = keys.clone().unwrap();
+        let socket = bind(0).map_err(|e| e.to_string())?;
+        set(status, "asking where this PC is on the internet…");
+        let (public, local) = match where_we_are(&socket) {
+            Ok(a) => a,
+            Err(e) => {
+                set(status, format!("⚠️ {e}"));
+                if stopped_during(stop, ROOM_EVERY) {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        let mine = nonce();
+        let waiting = format!("{name} is in your call: waiting for their Puppet (the same password on both sides?)");
+        set(status, waiting.as_str());
+        let found = room_wait(url, "room_join", &[("room", &room), ("addr", &public), ("local", &local), ("nonce", &mine)], streamer, stop, status, &waiting)?;
+        let Some((h, h_local, h_nonce)) = found else {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            continue;
+        };
+        let token = room_token(&secret, &h_nonce, &mine);
+        match punch(&socket, token, &addresses(&[&h, &h_local]), stop, status, Duration::from_secs(30)) {
+            Ok(addr) => {
+                connected.store(true, Ordering::SeqCst);
+                set(status, format!("✅ connected: sending your tracking to {name}"));
+                let lost = send(&socket, token, addr, stop, status).is_err();
+                connected.store(false, Ordering::SeqCst);
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if lost {
+                    set(status, format!("lost {name}: connecting again while they're in your call"));
+                }
+            }
+            Err(_) if stop.load(Ordering::SeqCst) => return Ok(()),
+            Err(e) => set(status, format!("⚠️ {e}")),
+        }
+        if stopped_during(stop, Duration::from_secs(3)) {
+            return Ok(());
+        }
+    }
+}
+
+/// Whether a password is long enough
+pub fn password_ok(password: &str) -> bool {
+    password.chars().count() >= MIN_PASSWORD
+}
+
+/// A Character connects by itself with its friend (their Discord id, the
+/// password) while they're in the call; the same one already running stays
+pub fn host_auto(key: usize, url: String, friend: String, password: String) {
+    let params = format!("{url}\0{friend}\0{password}");
+    if HOSTS.lock().unwrap().as_ref().and_then(|m| m.get(&key)).is_some_and(|s| s.params == params && !s.stop.load(Ordering::SeqCst)) {
+        return;
+    }
+    host_stop(key);
+    let mut session = Session::new("starting…");
+    session.params = params;
+    let (stop, status, frame, connected) = (session.stop.clone(), session.status.clone(), session.frame.clone(), session.connected.clone());
+    HOSTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, session);
+    thread::Builder::new()
+        .name("puppet link host by itself".into())
+        .spawn(move || {
+            if let Err(e) = room_host_run(&url, &friend, &password, &stop, &status, &frame, &connected) {
+                set(&status, format!("⚠️ {e}"));
+            }
+            connected.store(false, Ordering::SeqCst);
+        })
+        .ok();
+}
+
+/// Whether a Character's session is one connecting by itself
+pub fn host_is_auto(key: usize) -> bool {
+    HOSTS.lock().unwrap().as_ref().and_then(|m| m.get(&key)).is_some_and(|s| !s.params.is_empty())
+}
+
+/// The streamers a Puppet source (`owner`) sends to by itself: (their
+/// Discord id, the password). Those it no longer names stop; new ones start
+pub fn join_auto(owner: usize, url: &str, wanted: &[(String, String)]) {
+    let params = |id: &str, pw: &str| format!("{url}\0{id}\0{pw}");
+    let mut joins = JOINS.lock().unwrap();
+    joins.retain(|j| {
+        let keep = j.owner != owner || wanted.iter().any(|(id, pw)| j.session.params == params(id, pw) && !j.session.stop.load(Ordering::SeqCst));
+        if !keep {
+            j.session.stop.store(true, Ordering::SeqCst);
+        }
+        keep
+    });
+    for (id, pw) in wanted {
+        let p = params(id, pw);
+        if joins.iter().any(|j| j.session.params == p) {
+            continue;
+        }
+        if joins.len() >= MAX_JOINS {
+            break;
+        }
+        let mut session = Session::new("starting…");
+        session.params = p;
+        let (stop, status, connected) = (session.stop.clone(), session.status.clone(), session.connected.clone());
+        joins.push(Join { name: format!("auto:{id}"), owner, session });
+        let (url, id, pw) = (url.to_string(), id.clone(), pw.clone());
+        let ended = stop.clone();
+        thread::Builder::new()
+            .name("puppet link join by itself".into())
+            .spawn(move || {
+                if let Err(e) = room_join_run(&url, &id, &pw, &stop, &status, &connected) {
+                    set(&status, format!("⚠️ {e}"));
+                }
+                connected.store(false, Ordering::SeqCst);
+                ended.store(true, Ordering::SeqCst);
+            })
+            .ok();
     }
 }
 
@@ -1043,6 +1359,25 @@ mod tests {
         host_stop(key);
         assert!(got.is_some(), "no frame came: {status:?}");
         assert!(status.0.contains("connected") && status.1.contains("connected"), "{status:?}");
+    }
+
+    /// Both sides make the same room and secret; another password, another room
+    #[test]
+    fn rooms_from_ids_and_a_password() {
+        let (room, secret) = room_keys("111", "222", "hunter22");
+        let (room2, secret2) = room_keys("111", "222", "hunter22");
+        assert_eq!((room.as_str(), secret), (room2.as_str(), secret2));
+        assert_eq!(room.len(), 64);
+        assert!(room.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(room_keys("111", "222", "hunter23").0, room);
+        // (Who's the streamer matters)
+        assert_ne!(room_keys("222", "111", "hunter22").0, room);
+        // The room says nothing of the secret
+        assert!(!room.contains(&hex(&secret)[..16]));
+        let t = room_token(&secret, "aa", "bb");
+        assert_eq!(t, room_token(&secret, "aa", "bb"));
+        assert_ne!(t, room_token(&secret, "aa", "bc"));
+        assert!(password_ok("12345678") && !password_ok("1234567"));
     }
 
     /// (The friend's sessions are every Puppet's: one test at a time uses them)

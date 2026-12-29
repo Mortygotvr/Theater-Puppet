@@ -6,6 +6,12 @@
 // Then they connect PC to PC and this entry is deleted. Nothing is kept:
 // entries live in the script's cache and vanish after 5 minutes at most.
 //
+// Or by Discord and a password (no code): each side names the other's
+// Discord id and both the same password; their Puppets make a "room" from
+// them (64 hex digits: this script never sees the ids or the password). The
+// Character's side leaves its address in the room every 10 seconds while its
+// friend is in the Discord call; the friend's side finds it there.
+//
 // Setup: README.md next to this file.
 
 // Shown to everyone before their Puppet sends its IP address here: the name
@@ -15,6 +21,9 @@ const OWNER = "Theater Puppet";
 // How long a join code waits (seconds)
 const TTL = 300;
 
+// How long a room's entry stays without its Character's side coming back (seconds)
+const ROOM_TTL = 30;
+
 function doGet(e) {
   const p = (e && e.parameter) || {};
   const cache = CacheService.getScriptCache();
@@ -23,7 +32,7 @@ function doGet(e) {
   try {
     switch (p.action) {
       case "hello":
-        return reply({ ok: true, owner: OWNER, version: 1 });
+        return reply({ ok: true, owner: OWNER, version: 2 });
 
       case "host": {
         if (!isAddress(p.addr)) return reply({ ok: false, error: "no address given" });
@@ -56,6 +65,45 @@ function doGet(e) {
         const code = normalCode(p.code);
         const row = read(cache, code);
         if (row && row.token === p.token) cache.remove(code);
+        return reply({ ok: true });
+      }
+
+      // The Character's side, waiting in its room: its address left (again),
+      // and the friend's when they've come
+      case "room_host": {
+        const key = roomKey(p.room);
+        const nonce = cleanNonce(p.nonce);
+        if (!key || !nonce) return reply({ ok: false, error: "no room given" });
+        if (!isAddress(p.addr)) return reply({ ok: false, error: "no address given" });
+        let row = read(cache, key);
+        // (a new wait: a friend who came to an older one is forgotten)
+        if (!row || row.host_nonce !== nonce) row = { host_nonce: nonce };
+        row.host = p.addr;
+        row.host_local = clean(p.local);
+        cache.put(key, JSON.stringify(row), ROOM_TTL);
+        return reply({ ok: true, friend: row.friend || "", friend_local: row.friend_local || "", friend_nonce: row.friend_nonce || "" });
+      }
+
+      // The friend's side: the Character's address, theirs left for it
+      case "room_join": {
+        const key = roomKey(p.room);
+        const nonce = cleanNonce(p.nonce);
+        if (!key || !nonce) return reply({ ok: false, error: "no room given" });
+        if (!isAddress(p.addr)) return reply({ ok: false, error: "no address given" });
+        const row = read(cache, key);
+        if (!row || !row.host) return reply({ ok: false, error: "not there yet" });
+        row.friend = p.addr;
+        row.friend_local = clean(p.local);
+        row.friend_nonce = nonce;
+        cache.put(key, JSON.stringify(row), ROOM_TTL);
+        return reply({ ok: true, host: row.host, host_local: row.host_local || "", host_nonce: row.host_nonce, owner: OWNER });
+      }
+
+      // The Character's side connected (or gave up): its room emptied
+      case "room_done": {
+        const key = roomKey(p.room);
+        const row = key && read(cache, key);
+        if (row && row.host_nonce === cleanNonce(p.nonce)) cache.remove(key);
         return reply({ ok: true });
       }
 
@@ -102,4 +150,16 @@ function isAddress(a) {
 
 function clean(a) {
   return isAddress(a) ? a : "";
+}
+
+// A room: 64 hex digits (made by the Puppets from the Discord ids and the password)
+function roomKey(room) {
+  const r = String(room || "").toLowerCase();
+  return /^[0-9a-f]{64}$/.test(r) ? "room:" + r : "";
+}
+
+// A side's nonce: 16 hex digits
+function cleanNonce(n) {
+  const c = String(n || "").toLowerCase();
+  return /^[0-9a-f]{16}$/.test(c) ? c : "";
 }

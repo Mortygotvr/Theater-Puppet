@@ -31,6 +31,17 @@ to use it. Set up your own only if you'd rather not use that one.
 After you change the code, use **Deploy → Manage deployments → Edit → New
 version**. That keeps the same URL.
 
+## By Discord and a password (no code)
+
+Instead of a join code, each side can name the other's Discord user ID and
+both the same password (8 characters or more). Their Puppets then connect by
+themselves while both are in the Discord call Puppet listens to (💬 Discord
+voice on, with the call's channel id), and again after a drop.
+
+The meeting point never sees the IDs or the password: each Puppet turns them
+into a "room", 64 hex digits, and only that is sent. While its friend is in
+the call, the Character's side asks the meeting point every 10 seconds.
+
 ## Limits
 
 - Google limits how often a script can run each day. A join takes about a

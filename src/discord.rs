@@ -69,6 +69,8 @@ struct Shared {
     online: BTreeSet<String>,
     connected: bool,
     message: String,
+    /// Who this PC's Discord app is logged in as (its user id), from the handshake
+    me: Option<String>,
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
@@ -107,6 +109,21 @@ pub fn talking(id: &str) -> bool {
 /// Whether this Discord user (id) is in the channels now
 pub fn online(id: &str) -> bool {
     with(|s| s.connected && s.online.contains(id))
+}
+
+/// Whether it's listening to a call now (on, with a channel, Discord open)
+pub fn listening() -> bool {
+    with(|s| s.connected)
+}
+
+/// Who this PC's Discord app is logged in as (their user id), while listening
+pub fn me() -> Option<String> {
+    with(|s| if s.connected { s.me.clone() } else { None })
+}
+
+/// The name shown for a Discord user (id) seen in the channels
+pub fn name(id: &str) -> Option<String> {
+    with(|s| s.people.get(id).cloned())
 }
 
 /// How many are talking now
@@ -278,7 +295,10 @@ const EVENTS: [&str; 5] = ["SPEAKING_START", "SPEAKING_STOP", "VOICE_STATE_CREAT
 fn listen(channels: &[String]) -> io::Result<()> {
     let mut pipe = Pipe::open()?;
     pipe.send(OP_HANDSHAKE, &json!({ "v": 1, "client_id": CLIENT_ID }))?;
-    pipe.recv()?;
+    // (Its READY answer says who's logged in)
+    let ready = pipe.recv()?;
+    let me = user_id(&ready["data"]["user"]["id"]);
+    with(|s| s.me = me);
 
     with(|s| {
         s.people.clear();

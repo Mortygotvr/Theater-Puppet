@@ -41,6 +41,19 @@ const S_LINK_CONSENT: &CStr = c"link_consent";
 const S_LINK_CONSENT_URL: &CStr = c"link_consent_url";
 const S_LINK_PORT: &CStr = c"link_port";
 const S_LINK_CODE: &CStr = c"link_code";
+/// 🌍 By Discord and a password, connecting by itself: a Character's friend
+/// (their Discord user id) and password; a Puppet's streamers
+/// ("link_to_<n>", "link_to_pass_<n>", from 1)
+const S_LINK_FRIEND: &CStr = c"link_friend";
+const S_LINK_PASSWORD: &CStr = c"link_password";
+fn link_to_key(n: usize) -> CString {
+    cstring(&format!("link_to_{n}"))
+}
+fn link_pass_key(n: usize) -> CString {
+    cstring(&format!("link_to_pass_{n}"))
+}
+/// OBS's text property shown as dots
+const OBS_TEXT_PASSWORD: u32 = 1;
 
 /// Every Puppet and Character there is (their data), so a Puppet finds the
 /// Characters drawn in it (taken out before one is freed: a Puppet reads
@@ -393,6 +406,9 @@ struct Puppet {
     link_note: Mutex<String>,
     link_url: Mutex<String>,
     link_seen: Mutex<String>,
+    /// 🌍 Stopped by hand (or a join code made): not connecting by itself
+    /// until "▶ Connect by itself again"
+    link_paused: std::sync::atomic::AtomicBool,
     width: AtomicU32,
     height: AtomicU32,
     /// Supersampling: 1 (off), 2 or 4
@@ -657,6 +673,59 @@ fn consented(settings: Ptr) -> bool {
     !url.is_empty() && unsafe { (api.obs_data_get_bool)(settings, S_LINK_CONSENT.as_ptr()) } && get_string(settings, S_LINK_CONSENT_URL) == url
 }
 
+/// A Discord user id as typed: its digits ("" none)
+fn discord_id(typed: &str) -> String {
+    typed.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// A Character's friend by Discord and password: (their id, the password),
+/// when both are given and the password is long enough
+fn link_friend(settings: Ptr) -> Option<(String, String)> {
+    let id = discord_id(&get_string(settings, S_LINK_FRIEND));
+    let password = get_string(settings, S_LINK_PASSWORD);
+    (!id.is_empty() && crate::link::password_ok(&password)).then_some((id, password))
+}
+
+/// A Puppet's streamers by Discord and password, those with both (and how
+/// many boxes have an id: one more empty pair is shown)
+fn link_streamers(settings: Ptr) -> (Vec<(String, String)>, usize) {
+    let mut out = Vec::new();
+    let mut named = 0;
+    for n in 1..=crate::link::MAX_JOINS {
+        let id = discord_id(&get_string(settings, &link_to_key(n)));
+        let password = get_string(settings, &link_pass_key(n));
+        if !id.is_empty() {
+            named = n;
+            if crate::link::password_ok(&password) && !out.iter().any(|(i, _): &(String, String)| *i == id) {
+                out.push((id, password));
+            }
+        }
+    }
+    (out, named)
+}
+
+/// 🌍 Connecting by itself as the settings say: started, kept, or stopped
+/// (not while stopped by hand)
+fn link_apply(puppet: &Puppet, data: Ptr, settings: Ptr) {
+    let url = crate::link::meeting_point(&get_string(settings, S_LINK_URL));
+    let allowed = consented(settings) && !puppet.link_paused.load(Ordering::SeqCst);
+    let key = data as usize;
+    if puppet.character {
+        let port = unsafe { (obs::api().obs_data_get_int)(settings, S_LINK_PORT.as_ptr()) };
+        match link_friend(settings) {
+            Some((id, password)) if allowed && port == 0 => crate::link::host_auto(key, url, id, password),
+            _ => {
+                if crate::link::host_is_auto(key) {
+                    crate::link::host_stop(key);
+                }
+            }
+        }
+    } else {
+        let wanted = if allowed { link_streamers(settings).0 } else { Vec::new() };
+        crate::link::join_auto(key, &url, &wanted);
+    }
+}
+
 /// The 🌍 box: a Character's "Moved by a friend" (it makes the join code),
 /// a Puppet's "Send my tracking to a friend" (it types it)
 unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
@@ -670,12 +739,15 @@ unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
         let url = crate::link::meeting_point(&get_string(settings, S_LINK_URL));
         let direct = if character { (api.obs_data_get_int)(settings, S_LINK_PORT.as_ptr()) != 0 } else { get_string(settings, S_LINK_CODE).trim().contains(char::is_whitespace) };
         let agreed = consented(settings);
+        // (Connecting by itself set up: "▶ Connect by itself again" shown)
+        let by_itself = if character { !get_string(settings, S_LINK_FRIEND).trim().is_empty() } else { link_streamers(settings).1 > 0 };
+        let pairs = if character { 0 } else { (link_streamers(settings).1 + 1).clamp(2, crate::link::MAX_JOINS) };
         (api.obs_data_release)(settings);
         let group = (api.obs_properties_create)();
         let intro = if character {
-            c"A friend's own Theater Puppet sends their tracking (face, head, hands, their microphone's mouth) over the internet to this character. Make a join code, give it to them: they type it in their Theater Puppet → 🌍 Send my tracking to a friend."
+            c"A friend's own Theater Puppet sends their tracking (face, head, hands, their microphone's mouth) over the internet to this character. Give their Discord user ID and a password you both use: it connects by itself while they're in your Discord call (💬 Discord voice on in Puppet Configuration). Or make a join code for once."
         } else {
-            c"Your tracking (face, head, hands, your microphone's mouth) sent over the internet to a friend's Puppet Character. They give you a join code; type it here. To send to several streamers, connect with each one's code in turn."
+            c"Your tracking (face, head, hands, your microphone's mouth) sent over the internet to friends' Puppet Characters. Give each streamer's Discord user ID and the password you share: it connects by itself while they're in your Discord call (💬 Discord voice on in Puppet Configuration). Or type a join code they give you."
         };
         (api.obs_properties_add_text)(group, c"link_intro".as_ptr(), intro.as_ptr(), obs::OBS_TEXT_INFO);
         (api.obs_properties_add_text)(group, S_LINK_URL.as_ptr(), c"Meeting point (empty: Theater Puppet's own)".as_ptr(), obs::OBS_TEXT_DEFAULT);
@@ -690,18 +762,29 @@ unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
             None => "(asking it… open these properties again)".to_string(),
         };
         let notice = cstring(&format!(
-            "⚠️ Connecting sends this PC's public IP address to the meeting point run by {who}, so your friend's Puppet can reach yours. It's deleted as soon as you're connected, or after 5 minutes. Whoever has the join code can learn your IP address: only share it with people you trust. (Puppet never shows it on screen.)"
+            "⚠️ Connecting sends this PC's public IP address to the meeting point run by {who}, so your friend's Puppet can reach yours. It's deleted as soon as you're connected, or soon after you stop waiting. Whoever has your join code or password can learn your IP address: only share them with people you trust. (Puppet never shows it on screen.)"
         ));
         (api.obs_properties_add_text)(group, c"link_notice".as_ptr(), notice.as_ptr(), obs::OBS_TEXT_INFO);
         (api.obs_properties_add_bool)(group, S_LINK_CONSENT.as_ptr(), c"I understand: send my IP address to this meeting point".as_ptr());
         if character {
+            (api.obs_properties_add_text)(group, S_LINK_FRIEND.as_ptr(), c"Friend's Discord user ID".as_ptr(), obs::OBS_TEXT_DEFAULT);
+            (api.obs_properties_add_text)(group, S_LINK_PASSWORD.as_ptr(), c"Password (the same on both sides, 8+ characters)".as_ptr(), OBS_TEXT_PASSWORD);
             (api.obs_properties_add_int)(group, S_LINK_PORT.as_ptr(), c"Direct port instead (Tailscale, a forwarded port; 0: the meeting point)".as_ptr(), 0, 65535, 1);
-            (api.obs_properties_add_button2)(group, c"link_host".as_ptr(), c"🌍 Make a join code".as_ptr(), link_host_clicked, data);
+            (api.obs_properties_add_button2)(group, c"link_host".as_ptr(), c"🌍 Make a join code (once)".as_ptr(), link_host_clicked, data);
             (api.obs_properties_add_button2)(group, c"link_host_stop".as_ptr(), c"⏹ Stop".as_ptr(), link_stop_clicked, data);
         } else {
-            (api.obs_properties_add_text)(group, S_LINK_CODE.as_ptr(), c"Join code (each one adds a streamer)".as_ptr(), obs::OBS_TEXT_DEFAULT);
-            (api.obs_properties_add_button2)(group, c"link_join".as_ptr(), c"🌍 Connect and send my tracking".as_ptr(), link_join_clicked, data);
+            for n in 1..=pairs {
+                let id = cstring(&format!("Streamer {n}: Discord user ID"));
+                let password = cstring(&format!("Streamer {n}: password"));
+                (api.obs_properties_add_text)(group, link_to_key(n).as_ptr(), id.as_ptr(), obs::OBS_TEXT_DEFAULT);
+                (api.obs_properties_add_text)(group, link_pass_key(n).as_ptr(), password.as_ptr(), OBS_TEXT_PASSWORD);
+            }
+            (api.obs_properties_add_text)(group, S_LINK_CODE.as_ptr(), c"Or a join code (each one adds a streamer)".as_ptr(), obs::OBS_TEXT_DEFAULT);
+            (api.obs_properties_add_button2)(group, c"link_join".as_ptr(), c"🌍 Connect with the code".as_ptr(), link_join_clicked, data);
             (api.obs_properties_add_button2)(group, c"link_join_stop".as_ptr(), c"⏹ Stop sending (to all)".as_ptr(), link_stop_clicked, data);
+        }
+        if by_itself {
+            (api.obs_properties_add_button2)(group, c"link_resume".as_ptr(), c"▶ Connect by itself again".as_ptr(), link_resume_clicked, data);
         }
         let status = if character { crate::link::host_status(data as usize) } else { crate::link::join_status() };
         let note = puppet.link_note.lock().unwrap().clone();
@@ -747,6 +830,8 @@ unsafe extern "C" fn link_host_clicked(_props: Ptr, _button: Ptr, data: Ptr) -> 
             } else if port == 0 && !consented(settings) {
                 "⚠️ tick \"I understand\" first".to_string()
             } else {
+                // (A code for once: not connecting by itself meanwhile)
+                puppet.link_paused.store(true, Ordering::SeqCst);
                 crate::link::host_start(data as usize, url, port);
                 String::new()
             };
@@ -789,6 +874,7 @@ unsafe extern "C" fn link_stop_clicked(_props: Ptr, _button: Ptr, data: Ptr) -> 
         return false;
     }
     let puppet = unsafe { &*(data as *const Puppet) };
+    puppet.link_paused.store(true, Ordering::SeqCst);
     if puppet.character {
         crate::link::host_stop(data as usize);
     } else {
@@ -796,6 +882,23 @@ unsafe extern "C" fn link_stop_clicked(_props: Ptr, _button: Ptr, data: Ptr) -> 
     }
     *puppet.link_note.lock().unwrap() = "stopped".into();
     unsafe { (obs::api().obs_source_update_properties)(puppet.source) };
+    false
+}
+
+/// "▶ Connect by itself again": after a Stop or a join code
+unsafe extern "C" fn link_resume_clicked(_props: Ptr, _button: Ptr, data: Ptr) -> bool {
+    unsafe {
+        with_settings(data, |puppet, settings| {
+            puppet.link_paused.store(false, Ordering::SeqCst);
+            if puppet.character {
+                // (a join code's session gives way)
+                crate::link::host_stop(data as usize);
+            }
+            link_apply(puppet, data, settings);
+            puppet.link_note.lock().unwrap().clear();
+            (obs::api().obs_source_update_properties)(puppet.source);
+        });
+    }
     false
 }
 
@@ -1553,6 +1656,7 @@ unsafe fn make(settings: Ptr, source: Ptr, character: bool) -> Ptr {
         link_note: Mutex::new(String::new()),
         link_url: Mutex::new(String::new()),
         link_seen: Mutex::new(String::new()),
+        link_paused: std::sync::atomic::AtomicBool::new(false),
         styles_read: AtomicU64::new(0),
         source,
         parts,
@@ -1616,6 +1720,8 @@ unsafe extern "C" fn destroy(data: Ptr) {
     // A Character's long-distance link closed
     if puppet.character {
         crate::link::host_stop(data as usize);
+    } else {
+        crate::link::join_auto(data as usize, "", &[]);
     }
     crate::tracking::config::set_own(puppet.source as usize, None);
     crate::parts::remove_source(puppet.source);
@@ -1775,6 +1881,8 @@ unsafe extern "C" fn update(data: Ptr, settings: Ptr) {
             }
         }
         *puppet.link_url.lock().unwrap() = url;
+        // Connecting by itself, as now set
+        link_apply(puppet, data, settings);
     }
     {
         let mut r = puppet.remote.lock().unwrap();
