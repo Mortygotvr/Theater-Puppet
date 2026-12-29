@@ -3,6 +3,27 @@
 What's built but not yet tried live, newest first. Tick it (or tell Claude
 what went wrong) and it comes off the list.
 
+## 📱 Puppet from Phone (step 1: the picture over USB)
+No phone app yet: `phone-test-sender` stands in for it. Build it once with
+`cargo build --release` in `phone-test-sender/`.
+- [ ] Run `phone-test-sender\target\release\puppet-phone-test-sender.exe`.
+      In OBS add "📱 Puppet from Phone", untick "Through the USB cable"
+      (no phone to forward to). A coloured ball moves over the scene with
+      nothing around it; a half-see-through white bar along the bottom.
+- [ ] Reopen its properties: the status line gives the size, fps, decoding
+      time and "ms from drawn to here".
+- [ ] Close the sender: the last picture stays. Start it again: it picks up
+      within a couple of seconds, no OBS restart.
+- [ ] Keyboard, mouse and controller to the phone (Puppet Configuration's
+      Keyboard & mouse and Controller inputs on): the sender's window
+      prints an `input: {"desk": …, "pad": …}` line as you press keys,
+      move the mouse, press buttons. Untick "Send the keyboard and mouse"
+      or "Send the controller": that part turns to null.
+- [ ] Once the emulator runs (SVM on in the BIOS): `python build.py --install`
+      in `android/`, with the PuppetPhone emulator started. The app shows the
+      moving ball over a chequerboard. In OBS, "Through the USB cable" ticked
+      and the test sender closed: the same ball arrives from the emulator.
+
 ## 🌍 Long distance: a friend's tracking moves a Puppet Character
 Set up once: put `meeting-point/Code.gs` on Google Drive as described in
 `meeting-point/README.md`, and copy its `/exec` link.

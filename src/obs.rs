@@ -82,6 +82,7 @@ pub struct EffectParamInfo {
 /// gs_shader_param_type's texture
 pub const GS_SHADER_PARAM_TEXTURE: u32 = 12;
 
+pub const GS_R8: u32 = 2;
 pub const GS_RGBA: u32 = 3;
 pub const GS_RGBA16F: u32 = 9;
 pub const GS_R32F: u32 = 14;
@@ -209,6 +210,8 @@ api! {
     gs_draw_sprite: fn(Ptr, u32, u32, u32);
     gs_texture_create: fn(u32, u32, u32, u32, *const *const u8, u32) -> Ptr;
     gs_texture_destroy: fn(Ptr);
+    // A texture's pixels replaced (phone.rs: each video frame)
+    gs_texture_set_image: fn(Ptr, *const u8, u32, bool);
     gs_effect_create: fn(*const c_char, *const c_char, *mut *mut c_char) -> Ptr;
     gs_effect_destroy: fn(Ptr);
     gs_effect_get_param_by_name: fn(Ptr, *const c_char) -> Ptr;

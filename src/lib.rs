@@ -14,11 +14,13 @@ pub mod discord;
 pub mod link;
 pub mod lipsync;
 pub mod filters;
+pub mod h264;
 pub mod ik;
 pub mod model;
 pub mod motion;
 pub mod obs;
 pub mod parts;
+pub mod phone;
 pub mod place;
 pub mod plane;
 pub mod points;
@@ -163,6 +165,7 @@ pub extern "C" fn obs_module_load() -> bool {
     place::register();
     camera::register();
     remote::register();
+    phone::register();
     lipsync::register();
     // Tracking: its inputs (its settings are in the Puppet Configuration
     // window, theater-scripts/puppet_configuration.rhai, which Theater Scene
