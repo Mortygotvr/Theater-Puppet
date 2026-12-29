@@ -3,6 +3,52 @@
 What's built but not yet tried live, newest first. Tick it (or tell Claude
 what went wrong) and it comes off the list.
 
+## 🌍 Long distance: a friend's tracking moves a Puppet Character
+Set up once: put `meeting-point/Code.gs` on Google Drive as described in
+`meeting-point/README.md`, and copy its `/exec` link.
+- [ ] Character → 🌍 Moved by a friend: paste the link. Reopen the
+      properties and the notice names the meeting point's owner (its `OWNER`).
+- [ ] "🌍 Make a join code" with the box unticked: it asks you to tick it.
+      Ticked: a code like ABCD-1234 appears in "Now:" without reopening the
+      window. No IP address is shown anywhere, in the properties or the Log.
+- [ ] Change the link: the box unticks itself.
+- [ ] The friend's PC, a Theater Puppet → 🌍 Send my tracking to a friend:
+      same link, tick the box, type the code, Connect. Both sides say
+      "✅ connected" within a few seconds.
+- [ ] The Character follows the friend's face, head and hands. With Voice
+      on "🌍 Their own microphone", its mouth follows their mic.
+- [ ] "Only while its person is online": the Character is hidden while it
+      waits for the code and shows once connected. The friend stops, and it
+      hides again.
+- [ ] The friend closes OBS: within 15 seconds the Character goes back to
+      its animation and says it lost them.
+- [ ] Directly (Tailscale or a forwarded port): set a port on the
+      Character, make a code, and the friend types `<address>:<port> <code>`.
+- [ ] Both PCs behind the same router also connect.
+
+## 🎭 Puppet Character
+- [ ] Add a 🎭 Puppet Character and pick a GLB and the Theater Puppet it's
+      drawn in: it shows up in that Puppet's picture, under its styles and
+      filters, and moves with its own animation and idle.
+- [ ] Where (left/right, up/down, back/forward) and Turn move it.
+- [ ] A colour redeem naming the Character recolours only it. An animation
+      redeem plays on it alone.
+- [ ] Two Characters in one Puppet, then one deleted: no crash, and the
+      other stays.
+
+## 💬 Discord voice
+- [ ] Configuration → 🎤 Microphone → 💬 Discord voice: on, paste the
+      channel id. "Now:" says it's listening, and the people in the call are
+      listed.
+- [ ] Each avatar's 🎤 Voice lists them. Pick a friend: their mouth moves
+      only while they talk. With an Application Audio Capture of Discord as
+      "Discord's sound", it follows their voice with vowels.
+- [ ] Two talk at once: both jaws flap (or stay open, as set). Nobody
+      else's moves.
+- [ ] The first word isn't missed: how quickly Discord says who started.
+- [ ] A Character with a Discord voice and "only while online" hides when
+      that friend leaves the call and comes back when they rejoin.
+
 ## Tracking Profiles dock
 - [ ] Theater menu → Puppet's part → 🎭 Tracking Profiles: the dock opens,
       and keeps its place after OBS restarts.

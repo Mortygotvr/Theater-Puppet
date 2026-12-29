@@ -103,6 +103,11 @@ pub fn model(path: &Path) -> Result<Arc<Model>, String> {
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// A new id for something drawn as a prefab (picture planes share the count)
+pub fn next_id() -> u64 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A spawned GLB on screen
 pub struct Prefab {
     pub id: u64,

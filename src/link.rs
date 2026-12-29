@@ -1,0 +1,921 @@
+//! Long distance: a friend's own Puppet sends their tracking (face, head,
+//! hands… and their microphone's mouth) over the internet to a Puppet
+//! Character of yours, which moves by it.
+//!
+//! Finding each other: a meeting point, a Google Apps Script web app
+//! (meeting-point/Code.gs, deployed from Google Drive). Each side asks a STUN
+//! server (Google's) what address the internet sees it at, and leaves it at
+//! the meeting point under a join code: the Character's side makes the code,
+//! the friend's side types it. Then both send to each other at once (UDP
+//! hole punching): most home routers let that through, and from then on it
+//! goes PC to PC, the meeting point no longer used (its entry gone).
+//!
+//! Or directly, without the meeting point (Tailscale, a forwarded port): the
+//! Character listens on a port and makes its own code; the friend types
+//! "<address>:<port> <code>".
+//!
+//! Every packet carries the session's token (from the meeting point, or the
+//! code): anything else is dropped. Their IP address is told before it's
+//! sent (the consent in the properties), never shown on screen.
+//!
+//! The HTTPS calls go through Windows' own curl.exe (no TLS library here).
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use glam::{Quat, Vec3};
+use serde_json::Value;
+
+use crate::tracking::{EYE_SHAPES, Hand, Snapshot, Target};
+
+/// The meeting point used when a source names none: the one Theater Puppet
+/// ships with ("" none yet: a source must name one)
+pub const DEFAULT_MEETING_POINT: &str = "";
+
+/// The meeting point a source's setting names (its own, else the default)
+pub fn meeting_point(own: &str) -> String {
+    let own = own.trim();
+    if own.is_empty() { DEFAULT_MEETING_POINT.to_string() } else { own.to_string() }
+}
+
+// ---------------------------------------------------------------------------
+// What's sent: the tracking, packed
+
+/// Every packet starts with this, then the token, the kind, the sequence
+const MAGIC: &[u8; 4] = b"TPL1";
+const HEADER: usize = 4 + 8 + 1 + 4;
+const KIND_HELLO: u8 = 1;
+const KIND_FRAME: u8 = 2;
+const KIND_KEEP: u8 = 3;
+const KIND_BYE: u8 = 4;
+
+/// A friend's tracking as it arrives: what their Puppet tracks, their
+/// microphone's mouth (how open, the vowels), their height and mirror
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub snapshot: Snapshot,
+    pub mouth: Option<(f32, [f32; 5])>,
+    pub user_height: f32,
+    pub mirror: bool,
+}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn f(&mut self, v: f32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn fs(&mut self, v: &[f32]) {
+        v.iter().for_each(|x| self.f(*x));
+    }
+    fn quat(&mut self, q: Quat) {
+        self.fs(&q.to_array());
+    }
+    fn vec(&mut self, v: Vec3) {
+        self.fs(&v.to_array());
+    }
+    fn target(&mut self, t: Target) {
+        self.vec(t.position);
+        self.quat(t.rotation);
+    }
+    fn hand(&mut self, h: Hand) {
+        h.bend.iter().for_each(|b| self.fs(b));
+        self.fs(&h.spread);
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn f(&mut self) -> Option<f32> {
+        let (head, rest) = self.0.split_first_chunk::<4>()?;
+        self.0 = rest;
+        Some(f32::from_le_bytes(*head)).filter(|v| v.is_finite())
+    }
+    fn fs<const N: usize>(&mut self) -> Option<[f32; N]> {
+        let mut out = [0.0; N];
+        for v in &mut out {
+            *v = self.f()?;
+        }
+        Some(out)
+    }
+    fn quat(&mut self) -> Option<Quat> {
+        Some(Quat::from_array(self.fs::<4>()?).normalize())
+    }
+    fn vec(&mut self) -> Option<Vec3> {
+        Some(Vec3::from_array(self.fs::<3>()?))
+    }
+    fn target(&mut self) -> Option<Target> {
+        Some(Target { position: self.vec()?, rotation: self.quat()? })
+    }
+    fn hand(&mut self) -> Option<Hand> {
+        let mut bend = [[0.0; 3]; 5];
+        for b in &mut bend {
+            *b = self.fs::<3>()?;
+        }
+        Some(Hand { bend, spread: self.fs::<5>()? })
+    }
+}
+
+/// Which parts a frame has (its first word's bits)
+const HAS: [&str; 16] = ["shapes", "eyes", "eye_shapes", "head_turn", "head_position", "left_hand", "right_hand", "left_elbow", "right_elbow", "left_fingers", "right_fingers", "hips", "left_foot", "right_foot", "mouth", "mirror"];
+
+fn bit(name: &str) -> u32 {
+    1 << HAS.iter().position(|n| *n == name).unwrap()
+}
+
+/// A frame packed (after the header)
+pub fn pack(frame: &Frame) -> Vec<u8> {
+    let s = &frame.snapshot;
+    let mut has = 0u32;
+    let mut w = Writer(Vec::with_capacity(800));
+    w.0.extend_from_slice(&[0; 4]);
+    w.f(frame.user_height);
+    if let Some(v) = s.shapes {
+        has |= bit("shapes");
+        w.fs(&v);
+    }
+    if let Some([l, r]) = s.eyes {
+        has |= bit("eyes");
+        w.quat(l);
+        w.quat(r);
+    }
+    if let Some(v) = s.eye_shapes {
+        has |= bit("eye_shapes");
+        w.fs(&v);
+    }
+    if let Some(q) = s.head_turn {
+        has |= bit("head_turn");
+        w.quat(q);
+    }
+    if let Some(v) = s.head_position {
+        has |= bit("head_position");
+        w.vec(v);
+    }
+    for (name, t) in [("left_hand", s.left_hand), ("right_hand", s.right_hand)] {
+        if let Some(t) = t {
+            has |= bit(name);
+            w.target(t);
+        }
+    }
+    for (name, v) in [("left_elbow", s.left_elbow), ("right_elbow", s.right_elbow)] {
+        if let Some(v) = v {
+            has |= bit(name);
+            w.vec(v);
+        }
+    }
+    for (name, h) in [("left_fingers", s.left_fingers), ("right_fingers", s.right_fingers)] {
+        if let Some(h) = h {
+            has |= bit(name);
+            w.hand(h);
+        }
+    }
+    for (name, t) in [("hips", s.hips), ("left_foot", s.left_foot), ("right_foot", s.right_foot)] {
+        if let Some(t) = t {
+            has |= bit(name);
+            w.target(t);
+        }
+    }
+    if let Some((open, vowels)) = frame.mouth {
+        has |= bit("mouth");
+        w.f(open);
+        w.fs(&vowels);
+    }
+    if frame.mirror {
+        has |= bit("mirror");
+    }
+    w.0[..4].copy_from_slice(&has.to_le_bytes());
+    w.0
+}
+
+/// A packed frame read back (None: cut short or broken)
+pub fn unpack(bytes: &[u8]) -> Option<Frame> {
+    let (head, rest) = bytes.split_first_chunk::<4>()?;
+    let has = u32::from_le_bytes(*head);
+    let on = |name: &str| has & bit(name) != 0;
+    let mut r = Reader(rest);
+    let mut s = Snapshot::default();
+    let user_height = r.f()?;
+    if on("shapes") {
+        s.shapes = Some(r.fs::<52>()?);
+    }
+    if on("eyes") {
+        s.eyes = Some([r.quat()?, r.quat()?]);
+    }
+    if on("eye_shapes") {
+        s.eye_shapes = Some(r.fs::<EYE_SHAPES>()?);
+    }
+    if on("head_turn") {
+        s.head_turn = Some(r.quat()?);
+    }
+    if on("head_position") {
+        s.head_position = Some(r.vec()?);
+    }
+    if on("left_hand") {
+        s.left_hand = Some(r.target()?);
+    }
+    if on("right_hand") {
+        s.right_hand = Some(r.target()?);
+    }
+    if on("left_elbow") {
+        s.left_elbow = Some(r.vec()?);
+    }
+    if on("right_elbow") {
+        s.right_elbow = Some(r.vec()?);
+    }
+    if on("left_fingers") {
+        s.left_fingers = Some(r.hand()?);
+    }
+    if on("right_fingers") {
+        s.right_fingers = Some(r.hand()?);
+    }
+    if on("hips") {
+        s.hips = Some(r.target()?);
+    }
+    if on("left_foot") {
+        s.left_foot = Some(r.target()?);
+    }
+    if on("right_foot") {
+        s.right_foot = Some(r.target()?);
+    }
+    let mouth = if on("mouth") { Some((r.f()?, r.fs::<5>()?)) } else { None };
+    Some(Frame { snapshot: s, mouth, user_height, mirror: on("mirror") })
+}
+
+fn packet(token: u64, kind: u8, seq: u32, body: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(HEADER + body.len());
+    p.extend_from_slice(MAGIC);
+    p.extend_from_slice(&token.to_le_bytes());
+    p.push(kind);
+    p.extend_from_slice(&seq.to_le_bytes());
+    p.extend_from_slice(body);
+    p
+}
+
+/// A packet's kind, sequence and body, when it's ours with this token
+fn open_packet(bytes: &[u8], token: u64) -> Option<(u8, u32, &[u8])> {
+    if bytes.len() < HEADER || &bytes[..4] != MAGIC || u64::from_le_bytes(bytes[4..12].try_into().ok()?) != token {
+        return None;
+    }
+    Some((bytes[12], u32::from_le_bytes(bytes[13..17].try_into().ok()?), &bytes[HEADER..]))
+}
+
+// ---------------------------------------------------------------------------
+// Where the internet sees us: STUN (RFC 5389's binding request)
+
+const STUN_SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun1.l.google.com:19302"];
+const STUN_MAGIC: u32 = 0x2112_A442;
+
+fn stun_request(id: [u8; 12]) -> Vec<u8> {
+    let mut p = vec![0x00, 0x01, 0x00, 0x00];
+    p.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+    p.extend_from_slice(&id);
+    p
+}
+
+/// The address a STUN answer says we're seen at
+fn stun_answer(bytes: &[u8], id: [u8; 12]) -> Option<SocketAddrV4> {
+    if bytes.len() < 20 || bytes[0..2] != [0x01, 0x01] || bytes[8..20] != id {
+        return None;
+    }
+    let len = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
+    let mut at = 20;
+    let end = (20 + len).min(bytes.len());
+    let mut plain = None;
+    while at + 4 <= end {
+        let kind = u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+        let size = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+        let v = bytes.get(at + 4..at + 4 + size)?;
+        if v.len() >= 8 && v[1] == 1 {
+            let port = u16::from_be_bytes([v[2], v[3]]);
+            let ip = u32::from_be_bytes([v[4], v[5], v[6], v[7]]);
+            match kind {
+                // XOR-MAPPED-ADDRESS
+                0x0020 => return Some(SocketAddrV4::new(Ipv4Addr::from(ip ^ STUN_MAGIC), port ^ (STUN_MAGIC >> 16) as u16)),
+                // MAPPED-ADDRESS (old servers)
+                0x0001 => plain = Some(SocketAddrV4::new(Ipv4Addr::from(ip), port)),
+                _ => {}
+            }
+        }
+        at += 4 + size.div_ceil(4) * 4;
+    }
+    plain
+}
+
+/// Where `socket` is seen from the internet, by each STUN server that answered
+fn public_addresses(socket: &UdpSocket) -> Vec<SocketAddrV4> {
+    let mut out = Vec::new();
+    for server in STUN_SERVERS {
+        let Some(addr) = server.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) else { continue };
+        let id: [u8; 12] = std::array::from_fn(|_| fastrand_u8());
+        for _ in 0..3 {
+            if socket.send_to(&stun_request(id), addr).is_err() {
+                break;
+            }
+            let until = Instant::now() + Duration::from_millis(700);
+            let mut buf = [0u8; 512];
+            let mut got = None;
+            while Instant::now() < until {
+                match socket.recv_from(&mut buf) {
+                    Ok((n, from)) if from == addr => {
+                        got = stun_answer(&buf[..n], id);
+                        if got.is_some() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                    Err(_) => break,
+                }
+            }
+            if let Some(a) = got {
+                out.push(a);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// This PC's address on its own network (the friend may be behind the same router)
+fn local_ip() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    // (no packet goes out: connect only picks the route)
+    s.connect("8.8.8.8:80").ok()?;
+    match s.local_addr().ok()? {
+        SocketAddr::V4(a) => Some(*a.ip()),
+        _ => None,
+    }
+}
+
+fn fastrand_u8() -> u8 {
+    (random_u64() & 0xFF) as u8
+}
+
+/// A random number (the clock, the thread and an address, mixed)
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let here = &h as *const _ as usize;
+    h.write_usize(here);
+    h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// The meeting point: a Google Apps Script web app, asked through curl.exe
+
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Asks the meeting point `action` with `params`: its JSON answer (an error
+/// when it says ok: false, or can't be reached)
+fn ask(url: &str, action: &str, params: &[(&str, &str)]) -> Result<Value, String> {
+    if !url.starts_with("https://") {
+        return Err("the meeting point's link should start with https://".into());
+    }
+    let mut full = format!("{url}{}action={}", if url.contains('?') { '&' } else { '?' }, encode(action));
+    for (k, v) in params {
+        full.push_str(&format!("&{k}={}", encode(v)));
+    }
+    let mut cmd = std::process::Command::new("curl.exe");
+    cmd.args(["-s", "-L", "--max-time", "20", &full]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // (no console window popping up over OBS)
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| format!("couldn't run curl.exe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("the meeting point didn't answer (curl: {})", out.status));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "the meeting point's answer isn't what Puppet expects (is the link the web app's /exec link, deployed for Anyone?)".to_string())?;
+    if v["ok"].as_bool() == Some(true) {
+        Ok(v)
+    } else {
+        Err(v["error"].as_str().unwrap_or("the meeting point said no").to_string())
+    }
+}
+
+/// Who runs each meeting point (its link → its owner's name, or why not known)
+/// (None: being asked now)
+static OWNERS: Mutex<Option<HashMap<String, Option<Result<String, String>>>>> = Mutex::new(None);
+
+/// Who runs the meeting point at `url` (the consent names them): None while
+/// it's being asked (asked once, in the background)
+pub fn owner(url: &str) -> Option<Result<String, String>> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Some(Err("no meeting point".into()));
+    }
+    let mut owners = OWNERS.lock().unwrap();
+    let map = owners.get_or_insert_with(HashMap::new);
+    if let Some(known) = map.get(&url) {
+        return known.clone();
+    }
+    map.insert(url.clone(), None);
+    drop(owners);
+    let asked = url.clone();
+    thread::spawn(move || {
+        let found = ask(&asked, "hello", &[]).map(|v| v["owner"].as_str().unwrap_or("(unnamed)").to_string());
+        if let Some(map) = OWNERS.lock().unwrap().as_mut() {
+            map.insert(asked, Some(found));
+        }
+    });
+    None
+}
+
+/// Forgets who runs `url` (asked again next time: after it failed)
+pub fn forget_owner(url: &str) {
+    if let Some(map) = OWNERS.lock().unwrap().as_mut() {
+        map.remove(url.trim());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sessions: a Character's (hosting, receiving) and the friend's (joining, sending)
+
+/// How long without a packet before it's lost, and a frame stays fresh
+const LOST: Duration = Duration::from_secs(15);
+const FRESH: Duration = Duration::from_millis(800);
+/// How long a join code waits for the friend
+const WAIT: Duration = Duration::from_secs(300);
+
+struct Session {
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
+    /// The friend's latest frame and when (a Character's)
+    frame: Arc<Mutex<Option<(Frame, Instant)>>>,
+    connected: Arc<AtomicBool>,
+}
+
+impl Session {
+    fn new(status: &str) -> Session {
+        Session { stop: Arc::new(AtomicBool::new(false)), status: Arc::new(Mutex::new(status.into())), frame: Arc::new(Mutex::new(None)), connected: Arc::new(AtomicBool::new(false)) }
+    }
+}
+
+/// Each Character's session (by its source), and the friend's one
+static HOSTS: Mutex<Option<HashMap<usize, Session>>> = Mutex::new(None);
+static JOIN: Mutex<Option<Session>> = Mutex::new(None);
+
+fn set(status: &Mutex<String>, text: impl Into<String>) {
+    let text = text.into();
+    let mut s = status.lock().unwrap();
+    if *s != text {
+        crate::log(&format!("[Puppet] 🌍 {text}"));
+        *s = text;
+    }
+}
+
+/// A Character starts waiting for its friend: through the meeting point at
+/// `url`, or directly on `port` (0: through the meeting point)
+pub fn host_start(key: usize, url: String, port: u16) {
+    host_stop(key);
+    let session = Session::new("starting…");
+    let (stop, status, frame, connected) = (session.stop.clone(), session.status.clone(), session.frame.clone(), session.connected.clone());
+    HOSTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, session);
+    thread::Builder::new()
+        .name("puppet link host".into())
+        .spawn(move || {
+            if let Err(e) = host_run(&url, port, &stop, &status, &frame, &connected) {
+                set(&status, format!("⚠️ {e}"));
+            }
+            connected.store(false, Ordering::SeqCst);
+        })
+        .ok();
+}
+
+pub fn host_stop(key: usize) {
+    if let Some(s) = HOSTS.lock().unwrap().as_mut().and_then(|m| m.remove(&key)) {
+        s.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A Character's session's status ("" none)
+pub fn host_status(key: usize) -> String {
+    HOSTS.lock().unwrap().as_ref().and_then(|m| m.get(&key)).map(|s| s.status.lock().unwrap().clone()).unwrap_or_default()
+}
+
+pub fn host_connected(key: usize) -> bool {
+    HOSTS.lock().unwrap().as_ref().and_then(|m| m.get(&key)).is_some_and(|s| s.connected.load(Ordering::SeqCst))
+}
+
+/// A Character's friend's latest frame, while fresh
+pub fn host_frame(key: usize) -> Option<Frame> {
+    let hosts = HOSTS.lock().unwrap();
+    let s = hosts.as_ref()?.get(&key)?;
+    let f = s.frame.lock().unwrap();
+    f.as_ref().filter(|(_, at)| at.elapsed() < FRESH).map(|(f, _)| f.clone())
+}
+
+/// The friend starts sending to a Character: `code` from the meeting point
+/// at `url`, or "<address>:<port> <code>" directly
+pub fn join_start(url: String, code: String) {
+    join_stop();
+    let session = Session::new("starting…");
+    let (stop, status, connected) = (session.stop.clone(), session.status.clone(), session.connected.clone());
+    *JOIN.lock().unwrap() = Some(session);
+    thread::Builder::new()
+        .name("puppet link join".into())
+        .spawn(move || {
+            if let Err(e) = join_run(&url, &code, &stop, &status, &connected) {
+                set(&status, format!("⚠️ {e}"));
+            }
+            connected.store(false, Ordering::SeqCst);
+        })
+        .ok();
+}
+
+pub fn join_stop() {
+    if let Some(s) = JOIN.lock().unwrap().take() {
+        s.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn join_status() -> String {
+    JOIN.lock().unwrap().as_ref().map(|s| s.status.lock().unwrap().clone()).unwrap_or_default()
+}
+
+/// OBS unloading the plugin: every session told to stop
+pub fn stop_all() {
+    join_stop();
+    if let Some(m) = HOSTS.lock().unwrap().as_mut() {
+        for (_, s) in m.drain() {
+            s.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A join code: four letters and four digits (no letters that look alike)
+pub fn make_code() -> String {
+    const LETTERS: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ";
+    let r = random_u64();
+    let letters: String = (0..4).map(|i| LETTERS[((r >> (i * 8)) % LETTERS.len() as u64) as usize] as char).collect();
+    format!("{letters}-{:04}", (r >> 32) % 10000)
+}
+
+/// A direct session's token, from its code (both sides type the same)
+pub fn code_token(code: &str) -> u64 {
+    // FNV-1a over the code, upper case, without spaces or dashes
+    code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+fn bind(port: u16) -> io::Result<UdpSocket> {
+    let s = UdpSocket::bind(("0.0.0.0", port))?;
+    s.set_read_timeout(Some(Duration::from_millis(50)))?;
+    Ok(s)
+}
+
+/// The addresses (public, and on its own network) a side leaves at the meeting point
+fn where_we_are(socket: &UdpSocket) -> Result<(String, String), String> {
+    let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+    let public = public_addresses(socket);
+    let first = public.first().ok_or("couldn't learn this PC's internet address (no answer from Google's STUN servers: no internet, or UDP blocked)")?;
+    if public.len() > 1 && public.iter().any(|a| a.port() != first.port()) {
+        crate::log("[Puppet] 🌍 ⚠️ this router gives each destination its own port (symmetric NAT): a direct connection may not get through; Tailscale or a forwarded port does");
+    }
+    let local = local_ip().map(|ip| format!("{ip}:{port}")).unwrap_or_default();
+    Ok((first.to_string(), local))
+}
+
+/// Both sides send hellos to each other's addresses until one comes back:
+/// the address it came from
+fn punch(socket: &UdpSocket, token: u64, to: &[SocketAddr], stop: &AtomicBool, status: &Mutex<String>, wait: Duration) -> Result<SocketAddr, String> {
+    set(status, "reaching each other…");
+    let until = Instant::now() + wait;
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let mut buf = [0u8; 2048];
+    while Instant::now() < until {
+        if stop.load(Ordering::SeqCst) {
+            return Err("stopped".into());
+        }
+        if last.elapsed() >= Duration::from_millis(200) {
+            last = Instant::now();
+            for addr in to {
+                let _ = socket.send_to(&packet(token, KIND_HELLO, 0, &[]), addr);
+            }
+        }
+        if let Ok((n, from)) = socket.recv_from(&mut buf) {
+            if open_packet(&buf[..n], token).is_some() {
+                // (one more, so the other side hears back too)
+                let _ = socket.send_to(&packet(token, KIND_HELLO, 0, &[]), from);
+                return Ok(from);
+            }
+        }
+    }
+    Err("couldn't get through to each other (a strict router on one side: try Tailscale, or a forwarded port and a direct code)".into())
+}
+
+fn addresses(list: &[&str]) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = list.iter().filter_map(|a| a.trim().parse().ok()).collect();
+    out.dedup();
+    out
+}
+
+fn host_run(url: &str, port: u16, stop: &AtomicBool, status: &Mutex<String>, frame: &Mutex<Option<(Frame, Instant)>>, connected: &AtomicBool) -> Result<(), String> {
+    let socket = bind(port).map_err(|e| format!("couldn't open port {port}: {e}"))?;
+    let (token, friend) = if port != 0 {
+        // Directly: our own code, the friend types our address with it
+        let code = make_code();
+        set(status, format!("waiting for your friend. Direct: they type <this PC's address>:{port} {code}"));
+        let token = code_token(&code);
+        let mut buf = [0u8; 2048];
+        let started = Instant::now();
+        let from = loop {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if started.elapsed() > WAIT * 12 {
+                return Err("nobody came (an hour): make a new code".into());
+            }
+            if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                if open_packet(&buf[..n], token).is_some() {
+                    let _ = socket.send_to(&packet(token, KIND_HELLO, 0, &[]), from);
+                    break from;
+                }
+            }
+        };
+        (token, from)
+    } else {
+        set(status, "asking where this PC is on the internet…");
+        let (public, local) = where_we_are(&socket)?;
+        let v = ask(url, "host", &[("addr", &public), ("local", &local)])?;
+        let code = v["code"].as_str().ok_or("the meeting point gave no code")?.to_string();
+        let token = u64::from_str_radix(v["token"].as_str().unwrap_or(""), 16).map_err(|_| "the meeting point gave no token")?;
+        set(status, format!("join code: {code}   (your friend types it in their Theater Puppet → 🌍 Send my tracking; it lasts 5 minutes)"));
+        // Waiting for the friend to join
+        let started = Instant::now();
+        let mut last_poll = Instant::now() - Duration::from_secs(10);
+        let (friend, friend_local) = loop {
+            if stop.load(Ordering::SeqCst) {
+                let _ = ask(url, "done", &[("code", &code), ("token", &format!("{token:016x}"))]);
+                return Ok(());
+            }
+            if started.elapsed() > WAIT {
+                return Err("nobody joined in 5 minutes: make a new code".into());
+            }
+            if last_poll.elapsed() >= Duration::from_secs(2) {
+                last_poll = Instant::now();
+                if let Ok(v) = ask(url, "poll", &[("code", &code), ("token", &format!("{token:016x}"))]) {
+                    let f = v["friend"].as_str().unwrap_or("");
+                    if !f.is_empty() {
+                        break (f.to_string(), v["friend_local"].as_str().unwrap_or("").to_string());
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let reached = punch(&socket, token, &addresses(&[&friend, &friend_local]), stop, status, Duration::from_secs(30));
+        let _ = ask(url, "done", &[("code", &code), ("token", &format!("{token:016x}"))]);
+        (token, reached?)
+    };
+    connected.store(true, Ordering::SeqCst);
+    set(status, "✅ connected: your friend's tracking moves this character");
+    receive(&socket, token, friend, stop, status, frame)
+}
+
+/// A Character's side, connected: frames in, a keepalive out each second
+fn receive(socket: &UdpSocket, token: u64, friend: SocketAddr, stop: &AtomicBool, status: &Mutex<String>, frame: &Mutex<Option<(Frame, Instant)>>) -> Result<(), String> {
+    let mut buf = [0u8; 2048];
+    let mut heard = Instant::now();
+    let mut kept = Instant::now();
+    let mut last_seq = 0u32;
+    while !stop.load(Ordering::SeqCst) {
+        if kept.elapsed() >= Duration::from_secs(1) {
+            kept = Instant::now();
+            let _ = socket.send_to(&packet(token, KIND_KEEP, 0, &[]), friend);
+        }
+        if heard.elapsed() > LOST {
+            return Err("lost your friend (nothing for 15 seconds): make a new code".into());
+        }
+        let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+        let Some((kind, seq, body)) = open_packet(&buf[..n], token) else { continue };
+        if from != friend {
+            continue;
+        }
+        heard = Instant::now();
+        match kind {
+            KIND_FRAME if seq > last_seq || last_seq.wrapping_sub(seq) > u32::MAX / 2 => {
+                last_seq = seq;
+                if let Some(f) = unpack(body) {
+                    *frame.lock().unwrap() = Some((f, Instant::now()));
+                }
+            }
+            KIND_BYE => {
+                set(status, "your friend stopped sending");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let _ = socket.send_to(&packet(token, KIND_BYE, 0, &[]), friend);
+    Ok(())
+}
+
+fn join_run(url: &str, code: &str, stop: &AtomicBool, status: &Mutex<String>, connected: &AtomicBool) -> Result<(), String> {
+    let code = code.trim();
+    let socket = bind(0).map_err(|e| e.to_string())?;
+    // "<address>:<port> <code>": directly
+    let (token, host) = if let Some((addr, direct_code)) = code.split_once(char::is_whitespace) {
+        let to: SocketAddr = addr.trim().to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())).ok_or_else(|| format!("couldn't find {addr}"))?;
+        let token = code_token(direct_code);
+        (token, punch(&socket, token, &[to], stop, status, Duration::from_secs(30))?)
+    } else {
+        set(status, "asking where this PC is on the internet…");
+        let (public, local) = where_we_are(&socket)?;
+        let v = ask(url, "join", &[("code", code), ("addr", &public), ("local", &local)])?;
+        let token = u64::from_str_radix(v["token"].as_str().unwrap_or(""), 16).map_err(|_| "the meeting point gave no token")?;
+        let host = v["host"].as_str().unwrap_or("").to_string();
+        let host_local = v["host_local"].as_str().unwrap_or("").to_string();
+        (token, punch(&socket, token, &addresses(&[&host, &host_local]), stop, status, Duration::from_secs(30))?)
+    };
+    connected.store(true, Ordering::SeqCst);
+    set(status, "✅ connected: sending your tracking");
+    send(&socket, token, host, stop, status)
+}
+
+/// The friend's side, connected: what this Puppet tracks, 30 times a second
+fn send(socket: &UdpSocket, token: u64, to: SocketAddr, stop: &AtomicBool, status: &Mutex<String>) -> Result<(), String> {
+    let mut seq = 1u32;
+    let mut buf = [0u8; 2048];
+    let mut heard = Instant::now();
+    let every = Duration::from_millis(33);
+    let mut next = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        if Instant::now() >= next {
+            next += every;
+            if next < Instant::now() {
+                next = Instant::now() + every;
+            }
+            let config = crate::tracking::config::get();
+            let frame = Frame {
+                snapshot: crate::tracking::snapshot(&config.assign),
+                mouth: crate::lipsync::mouth().map(|m| (m.open, m.vowels)),
+                user_height: config.user_height,
+                mirror: config.mirror,
+            };
+            let _ = socket.send_to(&packet(token, KIND_FRAME, seq, &pack(&frame)), to);
+            seq = seq.wrapping_add(1).max(1);
+        }
+        if heard.elapsed() > LOST {
+            return Err("lost the connection (nothing back for 15 seconds): join again with a new code".into());
+        }
+        if let Ok((n, from)) = socket.recv_from(&mut buf) {
+            if from == to {
+                if let Some((kind, ..)) = open_packet(&buf[..n], token) {
+                    heard = Instant::now();
+                    if kind == KIND_BYE {
+                        set(status, "the other side stopped");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    let _ = socket.send_to(&packet(token, KIND_BYE, 0, &[]), to);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame packed and read back is the same (and fits one packet)
+    #[test]
+    fn a_frame_goes_and_comes_back() {
+        let mut s = Snapshot::default();
+        let mut shapes = [0.0; 52];
+        shapes[17] = 0.75;
+        s.shapes = Some(shapes);
+        s.head_turn = Some(Quat::from_rotation_y(0.4));
+        s.head_position = Some(Vec3::new(0.0, 1.6, 0.1));
+        s.right_hand = Some(Target { position: Vec3::new(0.3, 1.2, 0.2), rotation: Quat::from_rotation_x(0.2) });
+        s.left_fingers = Some(Hand { bend: [[0.1, 0.2, 0.3]; 5], spread: [0.05; 5] });
+        s.eye_shapes = Some([0.5; EYE_SHAPES]);
+        let frame = Frame { snapshot: s, mouth: Some((0.6, [0.0, 1.0, 0.0, 0.0, 0.0])), user_height: 1.72, mirror: true };
+        let bytes = pack(&frame);
+        assert!(bytes.len() + HEADER < 1200, "{} bytes", bytes.len());
+        let back = unpack(&bytes).unwrap();
+        assert_eq!(back.snapshot.shapes.unwrap()[17], 0.75);
+        assert!(back.snapshot.head_turn.unwrap().abs_diff_eq(Quat::from_rotation_y(0.4), 1e-6));
+        assert_eq!(back.snapshot.head_position, Some(Vec3::new(0.0, 1.6, 0.1)));
+        assert_eq!(back.snapshot.right_hand.unwrap().position, Vec3::new(0.3, 1.2, 0.2));
+        assert!(back.snapshot.left_hand.is_none() && back.snapshot.hips.is_none());
+        assert_eq!(back.snapshot.left_fingers.unwrap().bend[4], [0.1, 0.2, 0.3]);
+        assert_eq!(back.mouth, Some((0.6, [0.0, 1.0, 0.0, 0.0, 0.0])));
+        assert_eq!((back.user_height, back.mirror), (1.72, true));
+        // Cut short: nothing
+        assert!(unpack(&bytes[..bytes.len() - 3]).is_none());
+        // The fullest frame still fits one packet
+        let full = Snapshot {
+            shapes: Some([1.0; 52]),
+            eyes: Some([Quat::IDENTITY; 2]),
+            eye_shapes: Some([1.0; EYE_SHAPES]),
+            head_turn: Some(Quat::IDENTITY),
+            head_position: Some(Vec3::ONE),
+            left_hand: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            right_hand: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            left_elbow: Some(Vec3::ONE),
+            right_elbow: Some(Vec3::ONE),
+            left_fingers: Some(Hand::default()),
+            right_fingers: Some(Hand::default()),
+            hips: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            left_foot: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            right_foot: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            ..Default::default()
+        };
+        let bytes = pack(&Frame { snapshot: full, mouth: Some((1.0, [0.2; 5])), user_height: 1.7, mirror: false });
+        assert!(bytes.len() + HEADER < 1200, "{} bytes", bytes.len());
+        assert!(unpack(&bytes).unwrap().snapshot.right_foot.is_some());
+    }
+
+    /// Only packets with the session's token are opened
+    #[test]
+    fn packets_need_the_token() {
+        let p = packet(42, KIND_FRAME, 7, b"abc");
+        assert_eq!(open_packet(&p, 42), Some((KIND_FRAME, 7, &b"abc"[..])));
+        assert!(open_packet(&p, 43).is_none());
+        assert!(open_packet(b"TPL1short", 42).is_none());
+    }
+
+    /// A STUN answer's XOR-MAPPED-ADDRESS read (RFC 5769's sample: 192.0.2.1:32853)
+    #[test]
+    fn stun_answers_are_read() {
+        let id = [0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae];
+        let mut a = vec![0x01, 0x01, 0x00, 0x0c];
+        a.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        a.extend_from_slice(&id);
+        a.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43]);
+        assert_eq!(stun_answer(&a, id), Some("192.0.2.1:32853".parse().unwrap()));
+        assert!(stun_answer(&a, [0; 12]).is_none(), "another request's answer");
+        assert_eq!(&stun_request(id)[..2], &[0x00, 0x01]);
+    }
+
+    /// Google's STUN servers say where this PC is (needs the internet: run by hand)
+    #[test]
+    #[ignore]
+    fn stun_from_here() {
+        let s = bind(0).unwrap();
+        let found = public_addresses(&s);
+        assert!(!found.is_empty(), "no STUN answer");
+        println!("seen as {} address(es); same port each: {}", found.len(), found.windows(2).all(|w| w[0].port() == w[1].port()));
+    }
+
+    /// Join codes: four letters, four digits; a direct code's token ignores case and dashes
+    #[test]
+    fn codes_and_tokens() {
+        let c = make_code();
+        assert_eq!(c.len(), 9, "{c}");
+        assert!(c[..4].chars().all(|ch| ch.is_ascii_uppercase()) && c[5..].chars().all(|ch| ch.is_ascii_digit()), "{c}");
+        assert_eq!(code_token("abcd-1234"), code_token("ABCD 1234"));
+        assert_ne!(code_token("ABCD-1234"), code_token("ABCD-1235"));
+        assert_eq!(encode("a b&c"), "a%20b%26c");
+    }
+
+    /// A session over this PC's own network: the friend's side sends, the
+    /// Character's side receives (directly, no meeting point)
+    #[test]
+    fn a_direct_session_carries_frames() {
+        let port = 49_871;
+        let key = 0x5eed;
+        host_start(key, String::new(), port);
+        // (the host's code is in its status)
+        let mut code = String::new();
+        for _ in 0..100 {
+            let s = host_status(key);
+            if let Some(c) = s.split_whitespace().last().filter(|c| c.len() == 9 && c.contains('-')) {
+                code = c.to_string();
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!code.is_empty(), "no code: {}", host_status(key));
+        join_start(String::new(), format!("127.0.0.1:{port} {code}"));
+        let mut got = None;
+        for _ in 0..200 {
+            got = host_frame(key);
+            if got.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let status = (host_status(key), join_status());
+        join_stop();
+        host_stop(key);
+        assert!(got.is_some(), "no frame came: {status:?}");
+        assert!(status.0.contains("connected") && status.1.contains("connected"), "{status:?}");
+    }
+}

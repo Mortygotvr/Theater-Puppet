@@ -9,8 +9,10 @@
 //!
 //! - `list`: every Puppet, its GLBs (name, shape keys, shown), animations,
 //!   colour slots;
-//! - `animation` {clip, mode: "once" | "loop" | "stop"} ("loop" with no clip:
-//!   back to the idle motion);
+//! - `animation` {clip, mode: "once" | "loop" | "stop", whole} ("loop" with no clip:
+//!   back to the idle motion; "once" with whole: true, the clip takes all of the
+//!   avatar's bones from the tracking, even those it does not move. The face is
+//!   the user's choice, the source's "Animations take over the face");
 //! - `shape` {glb, key, state: "on" | "off" | "pingpong", value (0–1, on's
 //!   and ping-pong's top), period (seconds, ping-pong's)};
 //! - `shape_anim` {glb, key, from, to (0–1), duration (s), type: "up" |
@@ -62,6 +64,14 @@
 //!   Answers {id, clip, duration, gone_after, contacts: [seconds from now]}.
 //!   `prefab_clear` {source}: every prefab there goes. `prefab_info` {glb}:
 //!   its animations, each {name, duration, contacts}.
+//!
+//! - `plane` {source, picture | layers: [{picture, size, offset, depth,
+//!   spin}], size, position [x, y, z] (from the avatar's feet, as a prefab),
+//!   tilt, scale, hold, pop, end ("fade", "shrink", "cut"), shrink, bites:
+//!   [{at, u, v, r}], eat_down, fit, name}: pictures (PNG, JPG, GIF) on a
+//!   flat plane, unlit, for `hold` seconds (plane.rs). A new one with the
+//!   name of one showing takes its place. Answers {id, gone_after}.
+//!   `plane_clear` {source, name?}: those planes (all of them) go.
 //!
 //! It answers `{"ok", "error"?, "puppets"?, "previews"?, "settings"?}`;
 //! each of `puppets` says whether it's on screen (`showing`).
@@ -311,6 +321,10 @@ pub struct Remote {
     pub prefabs: Vec<crate::prefab::Prefab>,
     /// The prefabs on screen to go at once (`prefab_clear`)
     pub prefab_clear: bool,
+    /// Picture planes spawned, not yet taken by the source (plane.rs)
+    pub planes: Vec<crate::plane::Plane>,
+    /// The planes on screen to go at once: by name ("" all)
+    pub plane_clear: Vec<String>,
 }
 
 impl Remote {
@@ -658,6 +672,7 @@ fn ask(args: &Value, source: Ptr, remote: &Shared, shown: &mut Option<Vec<bool>>
                         return Err(format!("no animation \"{clip}\""));
                     }
                     r.animation.play = Some(clip);
+                    r.animation.whole = args.get("whole").and_then(|v| v.as_bool()).unwrap_or(false);
                     *undo = Some(("animation".into(), Undo::Args(json!({ "action": "animation", "mode": "stop" }))));
                 }
             }
@@ -978,6 +993,32 @@ pub fn answer(args: &str) -> String {
             Ok(m) => json!({ "ok": true, "clips": m.clips.iter().map(|c| json!({ "name": c.name, "duration": c.duration, "contacts": c.contacts })).collect::<Vec<_>>() }).to_string(),
             Err(e) => json!({ "ok": false, "error": e }).to_string(),
         };
+    }
+    // A picture plane: spawned in one Puppet
+    if action == "plane" {
+        let Some((_, name, remote)) = targets.first() else {
+            return json!({ "ok": false, "error": "no Puppet source" }).to_string();
+        };
+        return match crate::plane::Spawn::from_args(&args).and_then(crate::plane::Plane::new) {
+            Ok((plane, mut plan)) => {
+                let mut r = remote.lock().unwrap();
+                if !plane.name.is_empty() {
+                    r.plane_clear.push(plane.name.clone());
+                }
+                r.planes.push(plane);
+                plan["ok"] = json!(true);
+                plan["source"] = json!(name);
+                plan.to_string()
+            }
+            Err(e) => json!({ "ok": false, "error": e }).to_string(),
+        };
+    }
+    if action == "plane_clear" {
+        let which = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        for (_, _, remote) in &targets {
+            remote.lock().unwrap().plane_clear.push(which.clone());
+        }
+        return json!({ "ok": true }).to_string();
     }
     if action == "prefab_clear" {
         for (_, _, remote) in &targets {

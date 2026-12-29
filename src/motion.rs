@@ -256,6 +256,9 @@ pub struct Rig {
     /// Its voice (the source's 🎤 Voice: "" the microphone, "none",
     /// "discord:<user id>") and how wide that opens its mouth
     pub voice: (String, f32),
+    /// A friend's microphone's mouth, sent with their tracking (link.rs):
+    /// how open, the vowels (its voice "link")
+    pub link_mouth: Option<(f32, [f32; 5])>,
     /// The next blink, when no face is tracked (seconds on `time`)
     next_blink: f32,
     pub points: Vec<Vec<[f32; 4]>>,
@@ -370,6 +373,7 @@ impl Rig {
             chest_last: None,
             thumb_lift: 0.0,
             voice: (String::new(), 1.0),
+            link_mouth: None,
             next_blink: 2.0,
             script: None,
             look: Default::default(),
@@ -974,6 +978,9 @@ impl Rig {
 impl Rig {
     /// The mouth its voice makes now (lipsync.rs), None when shut
     fn heard(&self) -> Option<crate::lipsync::Mouth> {
+        if self.voice.0 == crate::lipsync::VOICE_LINK {
+            return self.link_mouth.map(|(open, vowels)| crate::lipsync::shaped(open * self.voice.1.max(0.0), vowels));
+        }
         crate::lipsync::mouth_for(&self.voice.0, self.voice.1, self.time)
     }
 
@@ -1845,6 +1852,27 @@ mod tests {
             rig.step_with(1.0 / 60.0, still(), &face, &config);
         }
         assert_eq!(rig.morph[a], 0.0);
+    }
+
+    /// Each avatar its own voice: "none" shuts it while the microphone talks;
+    /// a friend's sent mouth ("link") opens it, times its intensity
+    #[test]
+    fn each_avatar_has_its_own_mouth() {
+        use crate::lipsync::{Mouth, VOICE_LINK, VOICE_NONE, hear};
+        let Some(mut rig) = rig() else { return };
+        let config = tracking::config::Config::default();
+        let a = rig.model.morph("Fcl_MTH_A").expect("a VRoid avatar");
+        hear(Mouth { open: 1.0, vowels: [1.0, 0.0, 0.0, 0.0, 0.0], ..Default::default() });
+        rig.voice = (VOICE_NONE.into(), 1.0);
+        rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
+        assert_eq!(rig.morph[a], 0.0, "no voice: the microphone doesn't open it");
+        rig.voice = (VOICE_LINK.into(), 0.5);
+        rig.link_mouth = Some((0.8, [1.0, 0.0, 0.0, 0.0, 0.0]));
+        rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
+        assert!((rig.morph[a] - 0.4).abs() < 1e-5, "the friend's mouth, half as wide: {}", rig.morph[a]);
+        rig.link_mouth = None;
+        rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
+        assert_eq!(rig.morph[a], 0.0, "nothing sent: shut");
     }
 
     #[test]

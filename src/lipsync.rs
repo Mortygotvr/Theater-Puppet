@@ -692,6 +692,15 @@ pub fn discord_status() -> String {
 /// or "discord:<user id>"
 pub const VOICE_NONE: &str = "none";
 pub const VOICE_DISCORD: &str = "discord:";
+/// A Character moved by a friend (link.rs): their own microphone's mouth
+pub const VOICE_LINK: &str = "link";
+
+/// A mouth this open with these vowels, in the shapes and mode of this
+/// PC's microphone settings (a friend's mouth, sent: link.rs)
+pub fn shaped(open: f32, vowels: [f32; 5]) -> Mouth {
+    let s = discord_settings();
+    Mouth { open: open.clamp(0.0, 1.0), vowels, mode: s.mode, shapes: s.shapes, keys: s.keys }
+}
 
 /// The mouth of an avatar whose voice is `voice`, `intensity` times as
 /// open; `time` (seconds) flaps the jaw

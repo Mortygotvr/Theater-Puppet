@@ -7,6 +7,7 @@ use std::path::Path;
 
 use glam::{Mat4, Quat, Vec3};
 
+#[derive(Clone)]
 pub struct Image {
     pub width: u32,
     pub height: u32,

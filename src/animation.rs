@@ -319,6 +319,14 @@ pub struct Control {
     pub loop_clip: String,
     /// A clip to play once, taken by the player
     pub play: Option<String>,
+    /// That clip takes all of the avatar's bones from the tracking (the head,
+    /// body, arms, fingers), even those it doesn't move itself
+    pub whole: bool,
+    /// The user's choice (the source's setting): a clip played once takes the
+    /// face too (mouth and eyes: no face tracking, no microphone), even when
+    /// it doesn't move the face itself. Off: the face stays tracked unless the
+    /// clip moves it
+    pub take_face: bool,
     pub stop: bool,
     /// The avatar's clips
     pub clips: Vec<String>,
@@ -364,6 +372,13 @@ impl Player {
             let weight = self.once.filter(|o| o.clip == clip).map(|o| o.weight).unwrap_or(0.0);
             self.once = Some(Layer { weight, ..Layer::new(clip) });
             self.moves = Moves::of(model, &model.clips[clip]);
+            if std::mem::take(&mut control.whole) {
+                self.moves.parts = vec![Taken::Head, Taken::Body, Taken::Arm(0), Taken::Arm(1), Taken::Fingers(0), Taken::Fingers(1)];
+            }
+            if control.take_face {
+                self.moves.mouth = true;
+                self.moves.eyes = true;
+            }
         }
         if std::mem::take(&mut control.stop) {
             if let Some(o) = self.once.as_mut() {
@@ -627,6 +642,22 @@ mod tests {
         let mut control = Control { loop_clip: "Idle".into(), play: Some("Nope".into()), ..Default::default() };
         player.sync(&model, &mut control);
         assert_eq!(control.playing, "");
+        // Played whole: it has all of the bones, moved or not; the face only
+        // when the user lets clips take it
+        let long = model_with(vec![lift("Idle", 2.0)]);
+        let mut whole = Player::default();
+        let mut asked = Control { play: Some("Idle".into()), whole: true, ..Default::default() };
+        whole.sync(&long, &mut asked);
+        assert!(!asked.whole, "taken");
+        for _ in 0..60 {
+            whole.step(&long, 1.0 / 60.0);
+        }
+        assert!(whole.taken(Taken::Fingers(1)) > 0.99 && whole.taken(Taken::Head) > 0.99);
+        assert_eq!(whole.taken_face(), (0.0, 0.0), "the face stays the user's");
+        asked.play = Some("Idle".into());
+        asked.take_face = true;
+        whole.sync(&long, &mut asked);
+        assert_eq!(whole.taken_face(), (1.0, 1.0), "the user lets clips take the face");
         let mut pose = Pose::rest(&model);
         let mut shown = 0.0;
         for _ in 0..120 {

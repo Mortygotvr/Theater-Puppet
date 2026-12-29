@@ -11,6 +11,7 @@ pub mod controller;
 pub mod dae;
 pub mod desk;
 pub mod discord;
+pub mod link;
 pub mod lipsync;
 pub mod filters;
 pub mod ik;
@@ -19,6 +20,7 @@ pub mod motion;
 pub mod obs;
 pub mod parts;
 pub mod place;
+pub mod plane;
 pub mod points;
 pub mod prefab;
 pub mod remote;
@@ -176,6 +178,8 @@ pub extern "C" fn obs_module_unload() {
     lipsync::detach();
     // Discord's connection closed (its thread ends)
     discord::stop();
+    // Long-distance sessions told to stop (their threads end)
+    link::stop_all();
     log("[Puppet] 🛑 Theater Puppet unloaded");
 }
 

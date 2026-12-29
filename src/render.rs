@@ -1351,6 +1351,14 @@ impl Gpu {
         for (id, key, model, fade) in now {
             if let Some(s) = pf.shown.iter_mut().find(|(i, ..)| i == id) {
                 s.3 = *fade;
+                // A new look (a picture plane's next frame): its textures, the
+                // same meshes (the old look's go below, unused)
+                if s.1 != *key {
+                    if !pf.looks.contains_key(key) {
+                        pf.looks.insert(key.clone(), upload_looks(model, 0));
+                    }
+                    s.1 = key.clone();
+                }
                 continue;
             }
             if !pf.looks.contains_key(key) {
