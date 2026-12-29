@@ -1815,7 +1815,7 @@ unsafe extern "C" fn update(data: Ptr, settings: Ptr) {
         }
     };
     *puppet.prop_files.lock().unwrap() = (file(S_CONTROLLER_MODEL, "gamepad.glb"), file(S_DESK_MODEL, "desk.glb"));
-    load_prop(puppet);
+    load_prop(puppet, None);
 
     // The GLBs drawn with it: loaded again when their list changes
     let extra_files: Vec<(usize, String, u64)> = (1..=extra_count(settings)).map(|n| (n, get_string(settings, &extra_key(n)))).filter(|(_, f)| !f.is_empty()).map(|(n, f)| { let w = written(&f); (n, f, w) }).collect();
@@ -2034,14 +2034,20 @@ fn filter_chain(puppet: &Puppet) -> Vec<FilterPass> {
 
 /// Loads the prop the Arms setting asks for (the controller, or the desk
 /// while Arms are on the Keyboard & mouse input), when it isn't the one loaded
-fn load_prop(puppet: &Puppet) {
-    // (A Character holds no controller: it isn't tracked)
-    if puppet.character {
-        return;
-    }
-    // (This Puppet's own Arms pick, else every Puppet's)
-    let own = puppet.motion.lock().unwrap().own_assign;
-    let at_desk = own.over(&crate::tracking::config::get().assign).arms == crate::tracking::Pick::Only(crate::tracking::Source::Desk);
+fn load_prop(puppet: &Puppet, friend: Option<&crate::link::Frame>) {
+    let at_desk = if puppet.character {
+        // A Character: what its friend's Arms are on (🌍), as they send it
+        // (neither: the one loaded stays)
+        match friend {
+            Some(f) if f.snapshot.desk.is_some() => true,
+            Some(f) if f.snapshot.controller.is_some() => false,
+            _ => return,
+        }
+    } else {
+        // (This Puppet's own Arms pick, else every Puppet's)
+        let own = puppet.motion.lock().unwrap().own_assign;
+        own.over(&crate::tracking::config::get().assign).arms == crate::tracking::Pick::Only(crate::tracking::Source::Desk)
+    };
     let prop_file = {
         let files = puppet.prop_files.lock().unwrap();
         if at_desk { files.1.clone() } else { files.0.clone() }
@@ -2315,8 +2321,10 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
         let over = planes.len().saturating_sub(crate::plane::MAX);
         planes.drain(..over);
     }
+    // 🌍 A Character moved by a friend: their tracking while it comes
+    let friend = if puppet.character { crate::link::host_frame(data as usize) } else { None };
     // Arms moved between the controller and the desk: the other GLB
-    load_prop(puppet);
+    load_prop(puppet, friend.as_ref());
     // The avatar's pose and springs, skinned (the render uploads them)
     let mut shown = None;
     if let Some(rig) = puppet.rig.lock().unwrap().as_mut() {
@@ -2332,8 +2340,7 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
         puppet.remote.lock().unwrap().step_fade(dt);
         rig.voice = puppet.voice.lock().unwrap().clone();
         // 🌍 A Character moved by a friend: their tracking (their height,
-        // their mirror) while it comes; else its animation
-        let friend = if puppet.character { crate::link::host_frame(data as usize) } else { None };
+        // their mirror, the controller or desk their Arms are on); else its animation
         rig.link_mouth = friend.as_ref().and_then(|f| f.mouth);
         match friend {
             Some(f) => {

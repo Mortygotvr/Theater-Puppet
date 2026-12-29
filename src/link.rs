@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 use glam::{Quat, Vec3};
 use serde_json::Value;
 
+use crate::tracking::desk::Desk;
+use crate::tracking::gamepad::Pad;
 use crate::tracking::{EYE_SHAPES, Hand, Snapshot, Target};
 
 /// The meeting point used when a source names none: the one Theater Puppet
@@ -87,6 +89,27 @@ impl Writer {
         h.bend.iter().for_each(|b| self.fs(b));
         self.fs(&h.spread);
     }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn pad(&mut self, p: Pad) {
+        self.u32(p.buttons);
+        self.f(p.left_trigger);
+        self.f(p.right_trigger);
+        self.fs(&p.left_stick);
+        self.fs(&p.right_stick);
+    }
+    fn desk(&mut self, d: Desk) {
+        d.keys.iter().for_each(|k| self.u64(*k));
+        self.u32(d.presses);
+        self.fs(&d.mouse);
+        self.0.push(d.buttons);
+        self.f(d.mouse_idle);
+        self.f(d.keys_idle);
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -120,10 +143,38 @@ impl Reader<'_> {
         }
         Some(Hand { bend, spread: self.fs::<5>()? })
     }
+    fn u32(&mut self) -> Option<u32> {
+        let (head, rest) = self.0.split_first_chunk::<4>()?;
+        self.0 = rest;
+        Some(u32::from_le_bytes(*head))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let (head, rest) = self.0.split_first_chunk::<8>()?;
+        self.0 = rest;
+        Some(u64::from_le_bytes(*head))
+    }
+    fn u8(&mut self) -> Option<u8> {
+        let (head, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(*head)
+    }
+    fn pad(&mut self) -> Option<Pad> {
+        Some(Pad { buttons: self.u32()?, left_trigger: self.f()?, right_trigger: self.f()?, left_stick: self.fs::<2>()?, right_stick: self.fs::<2>()? })
+    }
+    fn desk(&mut self) -> Option<Desk> {
+        let keys = [self.u64()?, self.u64()?, self.u64()?, self.u64()?];
+        Some(Desk { keys, presses: self.u32()?, mouse: self.fs::<2>()?, buttons: self.u8()?, mouse_idle: self.f()?, keys_idle: self.f()? })
+    }
 }
 
-/// Which parts a frame has (its first word's bits)
-const HAS: [&str; 16] = ["shapes", "eyes", "eye_shapes", "head_turn", "head_position", "left_hand", "right_hand", "left_elbow", "right_elbow", "left_fingers", "right_fingers", "hips", "left_foot", "right_foot", "mouth", "mirror"];
+/// Which parts a frame has (its first word's bits). New parts go at the end,
+/// their values after all the others': an older Puppet reads what it knows
+/// and leaves the rest
+const HAS: [&str; 18] = [
+    "shapes", "eyes", "eye_shapes", "head_turn", "head_position", "left_hand", "right_hand", "left_elbow", "right_elbow", "left_fingers", "right_fingers", "hips", "left_foot", "right_foot", "mouth", "mirror",
+    // The controller held, the keyboard and mouse (Arms on them)
+    "controller", "desk",
+];
 
 fn bit(name: &str) -> u32 {
     1 << HAS.iter().position(|n| *n == name).unwrap()
@@ -189,6 +240,14 @@ pub fn pack(frame: &Frame) -> Vec<u8> {
     if frame.mirror {
         has |= bit("mirror");
     }
+    if let Some(p) = s.controller {
+        has |= bit("controller");
+        w.pad(p);
+    }
+    if let Some(d) = s.desk {
+        has |= bit("desk");
+        w.desk(d);
+    }
     w.0[..4].copy_from_slice(&has.to_le_bytes());
     w.0
 }
@@ -244,6 +303,12 @@ pub fn unpack(bytes: &[u8]) -> Option<Frame> {
         s.right_foot = Some(r.target()?);
     }
     let mouth = if on("mouth") { Some((r.f()?, r.fs::<5>()?)) } else { None };
+    if on("controller") {
+        s.controller = Some(r.pad()?);
+    }
+    if on("desk") {
+        s.desk = Some(r.desk()?);
+    }
     Some(Frame { snapshot: s, mouth, user_height, mirror: on("mirror") })
 }
 
@@ -840,6 +905,25 @@ mod tests {
         let bytes = pack(&Frame { snapshot: full, mouth: Some((1.0, [0.2; 5])), user_height: 1.7, mirror: false });
         assert!(bytes.len() + HEADER < 1200, "{} bytes", bytes.len());
         assert!(unpack(&bytes).unwrap().snapshot.right_foot.is_some());
+    }
+
+    /// The controller held and the keyboard and mouse go too
+    #[test]
+    fn the_controller_and_the_desk_go() {
+        let pad = Pad { buttons: 0x1004, left_trigger: 0.5, right_trigger: 1.0, left_stick: [-0.25, 0.75], right_stick: [1.0, -1.0] };
+        let mut desk = Desk { presses: 42, mouse: [0.03, -0.01], buttons: 5, mouse_idle: 0.2, keys_idle: 1.5, ..Default::default() };
+        desk.press(b'W');
+        desk.press(0xA0);
+        let frame = Frame { snapshot: Snapshot { controller: Some(pad), desk: Some(desk), ..Default::default() }, mouth: Some((0.3, [0.2; 5])), user_height: 1.6, mirror: false };
+        let bytes = pack(&frame);
+        let back = unpack(&bytes).unwrap();
+        assert_eq!(back.snapshot.controller, Some(pad));
+        assert_eq!(back.snapshot.desk, Some(desk));
+        assert_eq!(back.mouth, Some((0.3, [0.2; 5])));
+        assert!(unpack(&bytes[..bytes.len() - 1]).is_none());
+        // Neither: none comes back
+        let back = unpack(&pack(&Frame::default())).unwrap();
+        assert!(back.snapshot.controller.is_none() && back.snapshot.desk.is_none());
     }
 
     /// Only packets with the session's token are opened
