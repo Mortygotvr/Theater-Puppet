@@ -678,7 +678,7 @@ unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
             c"Your tracking (face, head, hands, your microphone's mouth) sent over the internet to a friend's Puppet Character. They give you a join code; type it here."
         };
         (api.obs_properties_add_text)(group, c"link_intro".as_ptr(), intro.as_ptr(), obs::OBS_TEXT_INFO);
-        (api.obs_properties_add_text)(group, S_LINK_URL.as_ptr(), c"Meeting point (its Google Apps Script /exec link: meeting-point/README.md)".as_ptr(), obs::OBS_TEXT_DEFAULT);
+        (api.obs_properties_add_text)(group, S_LINK_URL.as_ptr(), c"Meeting point (leave empty for Theater Puppet's own, or another Google Apps Script /exec link: meeting-point/README.md)".as_ptr(), obs::OBS_TEXT_DEFAULT);
         // The IP notice: who runs the meeting point, asked from it
         let who = match crate::link::owner(&url) {
             _ if url.is_empty() => "(no meeting point given yet)".to_string(),

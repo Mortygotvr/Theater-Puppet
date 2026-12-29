@@ -34,8 +34,8 @@ use serde_json::Value;
 use crate::tracking::{EYE_SHAPES, Hand, Snapshot, Target};
 
 /// The meeting point used when a source names none: the one Theater Puppet
-/// ships with ("" none yet: a source must name one)
-pub const DEFAULT_MEETING_POINT: &str = "";
+/// ships with (meeting-point/Code.gs, deployed from the maintainer's Google Drive)
+pub const DEFAULT_MEETING_POINT: &str = "https://script.google.com/macros/s/AKfycbzaMDo-3CPmXV9_NGdjFC3x74zP3eY9WykcXmjF--3tMOzpFVrL58clT9RsiH4JpUFbhg/exec";
 
 /// The meeting point a source's setting names (its own, else the default)
 pub fn meeting_point(own: &str) -> String {
