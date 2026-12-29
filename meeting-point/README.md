@@ -10,6 +10,9 @@ under a join code, the other reads it, and then they connect directly. The
 entry is deleted once they're connected, or after 5 minutes. Nothing is
 stored anywhere else: it uses the script's cache, not a Sheet.
 
+Theater Puppet already comes with one: leave the **Meeting point** box empty
+to use it. Set up your own only if you'd rather not use that one.
+
 ## Setting it up (once)
 
 1. Go to [script.google.com](https://script.google.com) and click **New project**.
@@ -21,9 +24,9 @@ stored anywhere else: it uses the script's cache, not a Sheet.
    - *Who has access*: **Anyone**
 5. Click **Deploy**, allow the access Google asks for, and copy the **Web app
    URL**. It ends in `/exec`.
-6. Paste that URL into Puppet as the **Meeting point**. You can do this in a
-   Puppet Character's *🌍 Moved by a friend* box, or in a Theater Puppet's
-   *🌍 Send my tracking to a friend* box.
+6. Paste that URL into the **Meeting point** box, in a Puppet Character's
+   *🌍 Moved by a friend* or a Theater Puppet's *🌍 Send my tracking to a
+   friend*. Both sides must use the same meeting point.
 
 After you change the code, use **Deploy → Manage deployments → Edit → New
 version**. That keeps the same URL.
