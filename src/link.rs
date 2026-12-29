@@ -532,9 +532,12 @@ impl Session {
     }
 }
 
-/// Each Character's session (by its source), and the friend's one
+/// Each Character's session (by its source), and the friend's: one per
+/// streamer they send to (by the join code, without the address: never shown)
 static HOSTS: Mutex<Option<HashMap<usize, Session>>> = Mutex::new(None);
-static JOIN: Mutex<Option<Session>> = Mutex::new(None);
+static JOINS: Mutex<Vec<(String, Session)>> = Mutex::new(Vec::new());
+/// How many streamers one Puppet sends to at once
+pub const MAX_JOINS: usize = 8;
 
 fn set(status: &Mutex<String>, text: impl Into<String>) {
     let text = text.into();
@@ -586,13 +589,35 @@ pub fn host_frame(key: usize) -> Option<Frame> {
     f.as_ref().filter(|(_, at)| at.elapsed() < FRESH).map(|(f, _)| f.clone())
 }
 
-/// The friend starts sending to a Character: `code` from the meeting point
-/// at `url`, or "<address>:<port> <code>" directly
-pub fn join_start(url: String, code: String) {
-    join_stop();
+/// A join code as shown: its code alone ("<address>:<port> <code>"'s last
+/// word: the address is never shown), upper case
+fn shown_code(code: &str) -> String {
+    code.split_whitespace().last().unwrap_or("").to_ascii_uppercase()
+}
+
+/// The friend starts sending to one more Character: `code` from the meeting
+/// point at `url`, or "<address>:<port> <code>" directly. The same code again
+/// starts over; those that ended make room. Err: already sending to as many
+/// as it can
+pub fn join_start(url: String, code: String) -> Result<(), String> {
+    let name = shown_code(&code);
     let session = Session::new("starting…");
     let (stop, status, connected) = (session.stop.clone(), session.status.clone(), session.connected.clone());
-    *JOIN.lock().unwrap() = Some(session);
+    {
+        let mut joins = JOINS.lock().unwrap();
+        joins.retain(|(n, s)| {
+            let keep = *n != name && !s.stop.load(Ordering::SeqCst);
+            if !keep {
+                s.stop.store(true, Ordering::SeqCst);
+            }
+            keep
+        });
+        if joins.len() >= MAX_JOINS {
+            return Err(format!("already sending to {MAX_JOINS} streamers: stop first"));
+        }
+        joins.push((name, session));
+    }
+    let ended = stop.clone();
     thread::Builder::new()
         .name("puppet link join".into())
         .spawn(move || {
@@ -600,18 +625,34 @@ pub fn join_start(url: String, code: String) {
                 set(&status, format!("⚠️ {e}"));
             }
             connected.store(false, Ordering::SeqCst);
+            // (ended: its status stays shown, its place free for another)
+            ended.store(true, Ordering::SeqCst);
         })
         .ok();
+    Ok(())
 }
 
+/// Every streamer this Puppet sends to: stopped
 pub fn join_stop() {
-    if let Some(s) = JOIN.lock().unwrap().take() {
+    for (_, s) in JOINS.lock().unwrap().drain(..) {
         s.stop.store(true, Ordering::SeqCst);
     }
 }
 
+/// The friend's sessions' status ("" none): one alone as it is, several a
+/// line each with its code
 pub fn join_status() -> String {
-    JOIN.lock().unwrap().as_ref().map(|s| s.status.lock().unwrap().clone()).unwrap_or_default()
+    let joins = JOINS.lock().unwrap();
+    match joins.as_slice() {
+        [] => String::new(),
+        [(_, s)] => s.status.lock().unwrap().clone(),
+        all => all.iter().map(|(n, s)| format!("{n}: {}", s.status.lock().unwrap())).collect::<Vec<_>>().join("\n"),
+    }
+}
+
+/// How many streamers it's sending to now
+pub fn join_connected() -> usize {
+    JOINS.lock().unwrap().iter().filter(|(_, s)| s.connected.load(Ordering::SeqCst)).count()
 }
 
 /// OBS unloading the plugin: every session told to stop
@@ -973,6 +1014,7 @@ mod tests {
     /// Character's side receives (directly, no meeting point)
     #[test]
     fn a_direct_session_carries_frames() {
+        let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
         let port = 49_871;
         let key = 0x5eed;
         host_start(key, String::new(), port);
@@ -987,7 +1029,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(!code.is_empty(), "no code: {}", host_status(key));
-        join_start(String::new(), format!("127.0.0.1:{port} {code}"));
+        join_start(String::new(), format!("127.0.0.1:{port} {code}")).unwrap();
         let mut got = None;
         for _ in 0..200 {
             got = host_frame(key);
@@ -1001,5 +1043,49 @@ mod tests {
         host_stop(key);
         assert!(got.is_some(), "no frame came: {status:?}");
         assert!(status.0.contains("connected") && status.1.contains("connected"), "{status:?}");
+    }
+
+    /// (The friend's sessions are every Puppet's: one test at a time uses them)
+    static SENDING: Mutex<()> = Mutex::new(());
+
+    /// One Puppet sends to two streamers' Characters at once
+    #[test]
+    fn one_puppet_sends_to_two_streamers() {
+        let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let hosts = [(0x5eed_0001usize, 49_873u16), (0x5eed_0002, 49_874)];
+        let mut codes = Vec::new();
+        for (key, port) in hosts {
+            host_start(key, String::new(), port);
+            let mut code = String::new();
+            for _ in 0..100 {
+                if let Some(c) = host_status(key).split_whitespace().last().filter(|c| c.len() == 9 && c.contains('-')) {
+                    code = c.to_string();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!code.is_empty(), "no code: {}", host_status(key));
+            codes.push(code);
+        }
+        for ((_, port), code) in hosts.iter().zip(&codes) {
+            join_start(String::new(), format!("127.0.0.1:{port} {code}")).unwrap();
+        }
+        let mut both = false;
+        for _ in 0..200 {
+            if hosts.iter().all(|(key, _)| host_frame(*key).is_some()) {
+                both = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (status, connected) = (join_status(), join_connected());
+        join_stop();
+        for (key, _) in hosts {
+            host_stop(key);
+        }
+        assert!(both, "not both got frames: {status}");
+        assert_eq!(connected, 2, "{status}");
+        // A line per streamer, by its code, no address
+        assert!(codes.iter().all(|c| status.contains(c.as_str())) && !status.contains("127.0.0.1"), "{status}");
     }
 }

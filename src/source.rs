@@ -675,7 +675,7 @@ unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
         let intro = if character {
             c"A friend's own Theater Puppet sends their tracking (face, head, hands, their microphone's mouth) over the internet to this character. Make a join code, give it to them: they type it in their Theater Puppet → 🌍 Send my tracking to a friend."
         } else {
-            c"Your tracking (face, head, hands, your microphone's mouth) sent over the internet to a friend's Puppet Character. They give you a join code; type it here."
+            c"Your tracking (face, head, hands, your microphone's mouth) sent over the internet to a friend's Puppet Character. They give you a join code; type it here. To send to several streamers, connect with each one's code in turn."
         };
         (api.obs_properties_add_text)(group, c"link_intro".as_ptr(), intro.as_ptr(), obs::OBS_TEXT_INFO);
         (api.obs_properties_add_text)(group, S_LINK_URL.as_ptr(), c"Meeting point (empty: Theater Puppet's own)".as_ptr(), obs::OBS_TEXT_DEFAULT);
@@ -699,9 +699,9 @@ unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
             (api.obs_properties_add_button2)(group, c"link_host".as_ptr(), c"🌍 Make a join code".as_ptr(), link_host_clicked, data);
             (api.obs_properties_add_button2)(group, c"link_host_stop".as_ptr(), c"⏹ Stop".as_ptr(), link_stop_clicked, data);
         } else {
-            (api.obs_properties_add_text)(group, S_LINK_CODE.as_ptr(), c"Join code (ABCD-1234; directly: <address>:<port> <code>)".as_ptr(), obs::OBS_TEXT_DEFAULT);
+            (api.obs_properties_add_text)(group, S_LINK_CODE.as_ptr(), c"Join code (each one adds a streamer)".as_ptr(), obs::OBS_TEXT_DEFAULT);
             (api.obs_properties_add_button2)(group, c"link_join".as_ptr(), c"🌍 Connect and send my tracking".as_ptr(), link_join_clicked, data);
-            (api.obs_properties_add_button2)(group, c"link_join_stop".as_ptr(), c"⏹ Stop sending".as_ptr(), link_stop_clicked, data);
+            (api.obs_properties_add_button2)(group, c"link_join_stop".as_ptr(), c"⏹ Stop sending (to all)".as_ptr(), link_stop_clicked, data);
         }
         let status = if character { crate::link::host_status(data as usize) } else { crate::link::join_status() };
         let note = puppet.link_note.lock().unwrap().clone();
@@ -709,6 +709,8 @@ unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
             (true, true) if !agreed && !direct => "Now: tick the box above to connect".to_string(),
             (true, true) => "Now: not connected".to_string(),
             (true, false) => format!("Now: {note}"),
+            // (Sending to several streamers: a line each)
+            _ if status.contains('\n') => format!("Now, connected to {}:\n{status}", crate::link::join_connected()),
             _ => format!("Now: {status}"),
         };
         let line = cstring(&line);
@@ -769,8 +771,10 @@ unsafe extern "C" fn link_join_clicked(_props: Ptr, _button: Ptr, data: Ptr) -> 
             } else if !direct && !consented(settings) {
                 "⚠️ tick \"I understand\" first".to_string()
             } else {
-                crate::link::join_start(url, code);
-                String::new()
+                match crate::link::join_start(url, code) {
+                    Ok(()) => String::new(),
+                    Err(e) => format!("⚠️ {e}"),
+                }
             };
             *puppet.link_note.lock().unwrap() = note;
             (obs::api().obs_source_update_properties)(puppet.source);

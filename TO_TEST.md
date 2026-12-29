@@ -25,6 +25,10 @@ Set up once: put `meeting-point/Code.gs` on Google Drive as described in
 - [ ] Directly (Tailscale or a forwarded port): set a port on the
       Character, make a code, and the friend types `<address>:<port> <code>`.
 - [ ] Both PCs behind the same router also connect.
+- [ ] Several streamers: two streamers each make a code on a Character; the
+      friend connects with the first code, then types the second and
+      connects again. Both Characters move. "Now" has a line per code (no
+      address). "⏹ Stop sending (to all)" stops both.
 
 ## 🎭 Puppet Character
 - [ ] Add a 🎭 Puppet Character and pick a GLB and the Theater Puppet it's
