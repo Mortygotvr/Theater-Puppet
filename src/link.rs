@@ -119,6 +119,9 @@ pub struct Hold {
     pub hand_forward: f32,
     pub thumb_lift: f32,
     pub desk_offset: [f32; 2],
+    /// How much it holds the controller (or sits at the desk) now: 0 put
+    /// away (a clip playing has both arms), 1 in its hands (None: an older Puppet)
+    pub held: Option<f32>,
 }
 
 /// The sending Puppet's Hold now (its video tick keeps it)
@@ -398,6 +401,8 @@ pub fn pack(frame: &Frame) -> Vec<u8> {
     if let Some(h) = frame.hold {
         has |= bit("hold");
         w.fs(&[h.controller_offset[0], h.controller_offset[1], h.hand_offset[0], h.hand_offset[1], h.hand_roll, h.hand_forward, h.thumb_lift, h.desk_offset[0], h.desk_offset[1]]);
+        // (after the nine an older Puppet reads: the frame's last value)
+        w.f(h.held.unwrap_or(1.0));
     }
     w.0[..4].copy_from_slice(&has.to_le_bytes());
     w.0
@@ -463,7 +468,9 @@ pub fn unpack(bytes: &[u8]) -> Option<Frame> {
     let pose = if on("pose") { Some(r.link_pose()?) } else { None };
     let hold = if on("hold") {
         let v = r.fs::<9>()?;
-        Some(Hold { controller_offset: [v[0], v[1]], hand_offset: [v[2], v[3]], hand_roll: v[4], hand_forward: v[5], thumb_lift: v[6], desk_offset: [v[7], v[8]] })
+        // (an older Puppet sends nine)
+        let held = r.f().map(|w| w.clamp(0.0, 1.0));
+        Some(Hold { controller_offset: [v[0], v[1]], hand_offset: [v[2], v[3]], hand_roll: v[4], hand_forward: v[5], thumb_lift: v[6], desk_offset: [v[7], v[8]], held })
     } else {
         None
     };
@@ -1572,7 +1579,7 @@ mod tests {
         s.right_hand = Some(Target { position: Vec3::new(0.3, 1.2, 0.2), rotation: Quat::from_rotation_x(0.2) });
         s.left_fingers = Some(Hand { bend: [[0.1, 0.2, 0.3]; 5], spread: [0.05; 5] });
         s.eye_shapes = Some([0.5; EYE_SHAPES]);
-        let frame = Frame { snapshot: s, mouth: Some((0.6, [0.0, 1.0, 0.0, 0.0, 0.0])), user_height: 1.72, mirror: true, hold: Some(Hold { hand_roll: 12.0, desk_offset: [0.1, -0.2], ..Default::default() }), pose: None };
+        let frame = Frame { snapshot: s, mouth: Some((0.6, [0.0, 1.0, 0.0, 0.0, 0.0])), user_height: 1.72, mirror: true, hold: Some(Hold { hand_roll: 12.0, desk_offset: [0.1, -0.2], held: Some(0.25), ..Default::default() }), pose: None };
         let bytes = pack(&frame);
         assert!(bytes.len() + HEADER < 1200, "{} bytes", bytes.len());
         let back = unpack(&bytes).unwrap();
@@ -1585,8 +1592,11 @@ mod tests {
         assert_eq!(back.snapshot.left_fingers.unwrap().bend[4], [0.1, 0.2, 0.3]);
         assert_eq!(back.mouth, Some((0.6, [0.0, 1.0, 0.0, 0.0, 0.0])));
         assert_eq!((back.user_height, back.mirror), (1.72, true));
-        // Cut short: nothing
-        assert!(unpack(&bytes[..bytes.len() - 3]).is_none());
+        // Cut short (into what must be there; the held value last may be missing): nothing
+        assert!(unpack(&bytes[..bytes.len() - 7]).is_none());
+        // An older Puppet's frame, without it: read, held not known
+        assert_eq!(unpack(&bytes[..bytes.len() - 4]).unwrap().hold.unwrap().held, None);
+        assert_eq!(back.hold.unwrap().held, Some(0.25));
         // The fullest frame still fits one packet
         let full = Snapshot {
             shapes: Some([1.0; 52]),

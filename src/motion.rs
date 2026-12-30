@@ -259,6 +259,9 @@ pub struct Rig {
     /// A friend's avatar's pose (🌍 link.rs): copied over its own, bone by
     /// bone, its springs still its own
     pub link_pose: Option<crate::link::LinkPose>,
+    /// How much the friend's avatar holds its controller (or sits at the
+    /// desk) now: its own follows (put away while their clip has the arms)
+    pub link_held: Option<f32>,
     /// Its lip sync type (the source's 🎤 Voice: lipsync.rs's LIPS_*; "" as
     /// the 🎤 Microphone tab)
     pub lips: String,
@@ -386,6 +389,7 @@ impl Rig {
             voice: (String::new(), 1.0),
             lips: String::new(),
             link_pose: None,
+            link_held: None,
             link_mouth: None,
             held: Vec::new(),
             next_blink: 2.0,
@@ -577,14 +581,20 @@ impl Rig {
         let chest_bone = model.node("Spine2").or(bones.spine1);
         if let Some(prop) = self.prop.as_mut().filter(|p| p.is_desk()) {
             // A desk: in front of the chest at rest, turned with the body (it doesn't lean)
-            prop.fade(self.desk.is_some(), dt);
+            match self.link_held {
+                Some(w) => prop.weight = w,
+                None => prop.fade(self.desk.is_some(), dt),
+            }
             prop.step_desk(self.desk, motion.desk_look, dt);
             let rest_head = self.skeleton.rest_head();
             let anchor = chest_bone.map(|c| turn * self.rest.position(c)).unwrap_or(rest_head * 0.8);
             prop.place_desk(anchor, turn, rest_head.y / 1.5, motion.desk_offset);
         } else if let Some(prop) = self.prop.as_mut() {
             // (Put away while a clip played once has both arms)
-            prop.fade(self.pad.is_some() && !self.player.busy_arms(), dt);
+            match self.link_held {
+                Some(w) => prop.weight = w,
+                None => prop.fade(self.pad.is_some() && !self.player.busy_arms(), dt),
+            }
             let rest_head = self.skeleton.rest_head();
             let (chest, chest_turn) = self.chest_last.unwrap_or_else(|| (chest_bone.map(|c| turn * self.rest.position(c)).unwrap_or(rest_head * 0.8), turn));
             prop.hand_roll = motion.hand_roll;

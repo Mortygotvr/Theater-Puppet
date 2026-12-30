@@ -759,7 +759,11 @@ fn link_apply(puppet: &Puppet, data: Ptr, settings: Ptr) {
     } else {
         let password = get_string(settings, S_LINK_PASSWORD);
         let password = if allowed && crate::link::password_ok(&password) { password } else { String::new() };
-        crate::link::send_as(puppet.source as usize);
+        // (only the Puppet that sends: another Theater Puppet in the scene
+        // collection, without a password, doesn't take its place)
+        if !password.is_empty() {
+            crate::link::send_as(puppet.source as usize);
+        }
         crate::link::send_auto(key, &url, &password);
     }
 }
@@ -2544,11 +2548,6 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
     }
     // 🌍 A Character moved by a friend: their tracking while it comes
     let friend = if puppet.character { crate::link::host_frame(data as usize) } else { None };
-    // 🌍 The Theater Puppet sending: how it holds the controller goes with its tracking
-    if !puppet.character && crate::link::is_sending(puppet.source as usize) {
-        let m = *puppet.motion.lock().unwrap();
-        crate::link::set_hold(crate::link::Hold { controller_offset: m.controller_offset, hand_offset: m.hand_offset, hand_roll: m.hand_roll, hand_forward: m.hand_forward, thumb_lift: m.thumb_lift, desk_offset: m.desk_offset });
-    }
     // Arms moved between the controller and the desk: the other GLB
     load_prop(puppet, friend.as_ref());
     // The avatar's pose and springs, skinned (the render uploads them)
@@ -2589,6 +2588,7 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
         // their mirror, the controller or desk their Arms are on); else its animation
         rig.link_mouth = friend.as_ref().and_then(|f| f.mouth);
         rig.link_pose = friend.as_ref().and_then(|f| f.pose.clone());
+        rig.link_held = friend.as_ref().and_then(|f| f.hold).and_then(|h| h.held);
         match friend {
             Some(f) => {
                 let mut config = crate::tracking::config::get();
@@ -2609,8 +2609,12 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
             None => rig.step(dt, motion),
         }
         // 🌍 The Theater Puppet sending: its pose as it ends up goes with its tracking
+        // (and how it holds the controller: its settings, and how much it's in its hands now)
         if !puppet.character && crate::link::is_sending(puppet.source as usize) {
             crate::link::set_pose(rig.link_pose_now());
+            let m = *puppet.motion.lock().unwrap();
+            let held = rig.prop.as_ref().map_or(0.0, |p| p.weight);
+            crate::link::set_hold(crate::link::Hold { controller_offset: m.controller_offset, hand_offset: m.hand_offset, hand_roll: m.hand_roll, hand_forward: m.hand_forward, thumb_lift: m.thumb_lift, desk_offset: m.desk_offset, held: Some(held) });
         }
         // Its bones where they are now (projected where it's drawn: points.rs)
         *puppet.bones.lock().unwrap() = rig.points();
