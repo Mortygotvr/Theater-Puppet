@@ -7,8 +7,19 @@
 //!   part's box, centre and size in the source's pixels:
 //!   `{"source","width","height","parts":{"head":{"x","y","w","h","cx","cy","pixels"},…}}`
 //!   (`source` "" = the first Puppet; "{}" when there's none);
+//!   With `characters`: the Puppet Characters drawn in its picture. The
+//!   parts are its own avatar's only;
 //! - `theater_puppet_part_at(in string source, in float x, in float y, out string part)`:
-//!   the part at that point of the source (its pixels), "" for none.
+//!   the part at that point of the source (its pixels), "" for none;
+//! - `theater_puppet_figures(in string source, out string json)`: whose each
+//!   pixel of the map is, for Scene's own mask of each Character:
+//!   `{"source","width","height","map_width","map_height","characters":[names],"figure":base64}`,
+//!   `figure` a byte a pixel of the map (PARTS_SCALE times smaller), rows
+//!   from the top: 0 nothing drawn there, 255 the avatar, k `characters[k - 1]`.
+//!
+//! A Puppet Character (drawn in a Puppet's picture) is a source of these
+//! too: its parts are where it is in its Puppet's picture, in that Puppet's
+//! pixels, the answer naming its Puppet (`in`).
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Arc, Mutex};
@@ -23,6 +34,8 @@ pub struct PartMap {
     /// The source's size
     pub width: u32,
     pub height: u32,
+    /// The Characters drawn in it, their source names: figure 1, 2…
+    pub characters: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,20 +50,29 @@ pub struct PartBox {
 }
 
 impl PartMap {
-    /// The part at (x, y), the source's pixels
-    pub fn part_at(&self, x: f32, y: f32) -> Option<&'static str> {
+    /// The part of `figure` (0 the avatar, k a Character) at (x, y), the source's pixels
+    pub fn part_at(&self, figure: u8, x: f32, y: f32) -> Option<&'static str> {
         let p = &self.pixels;
         let mx = (x / self.width as f32 * p.width as f32).floor();
         let my = (y / self.height as f32 * p.height as f32).floor();
         if mx < 0.0 || my < 0.0 || mx >= p.width as f32 || my >= p.height as f32 {
             return None;
         }
-        let id = p.ids[my as usize * p.width as usize + mx as usize];
+        let i = my as usize * p.width as usize + mx as usize;
+        if p.figure.get(i).copied().unwrap_or(0) != figure {
+            return None;
+        }
+        let id = p.ids[i];
         (id > 0).then(|| PARTS.get(id as usize - 1).copied()).flatten()
     }
 
-    /// Each part's box, centre and size, the source's pixels
-    pub fn boxes(&self) -> Vec<(&'static str, PartBox)> {
+    /// The figure of the Character `name` (1, 2…)
+    pub fn figure_of(&self, name: &str) -> Option<u8> {
+        self.characters.iter().position(|c| c == name).map(|k| (k + 1) as u8)
+    }
+
+    /// Each part of `figure` (0 the avatar, k a Character): its box, centre and size, the source's pixels
+    pub fn boxes(&self, figure: u8) -> Vec<(&'static str, PartBox)> {
         let p = &self.pixels;
         let (sx, sy) = (self.width as f32 / p.width as f32, self.height as f32 / p.height as f32);
         // min x, min y, max x, max y, sum x, sum y, count
@@ -58,7 +80,7 @@ impl PartMap {
         for y in 0..p.height {
             for x in 0..p.width {
                 let id = p.ids[(y * p.width + x) as usize];
-                if id == 0 || id as usize > PARTS.len() {
+                if id == 0 || id as usize > PARTS.len() || p.figure.get((y * p.width + x) as usize).copied().unwrap_or(0) != figure {
                     continue;
                 }
                 let a = &mut acc[id as usize - 1];
@@ -93,15 +115,39 @@ impl PartMap {
             .collect()
     }
 
-    pub fn json(&self, source: &str) -> String {
+    /// The parts of `figure` (0 the avatar, with the Characters in it; k a
+    /// Character, `source` its name, in the Puppet `host`)
+    pub fn json(&self, source: &str, figure: u8, host: &str) -> String {
         let parts: serde_json::Map<String, serde_json::Value> = self
-            .boxes()
+            .boxes(figure)
             .into_iter()
             .map(|(name, b)| {
                 (name.to_string(), serde_json::json!({ "x": b.x, "y": b.y, "w": b.w, "h": b.h, "cx": b.cx, "cy": b.cy, "pixels": b.pixels }))
             })
             .collect();
-        serde_json::json!({ "source": source, "width": self.width, "height": self.height, "parts": parts }).to_string()
+        let mut out = serde_json::json!({ "source": source, "width": self.width, "height": self.height, "parts": parts });
+        if figure == 0 {
+            out["characters"] = serde_json::json!(self.characters);
+        } else {
+            out["in"] = serde_json::json!(host);
+        }
+        out.to_string()
+    }
+
+    /// Whose each pixel of the map is (theater_puppet_figures)
+    pub fn figures_json(&self, source: &str) -> String {
+        let p = &self.pixels;
+        serde_json::json!({
+            "source": source,
+            "width": self.width,
+            "height": self.height,
+            "map_width": p.width,
+            "map_height": p.height,
+            "characters": self.characters,
+            // 0 nothing, 255 the avatar, k a Character
+            "figure": crate::thumbs::base64(&p.ids.iter().zip(&p.figure).map(|(&id, &f)| if id == 0 { 0 } else if f == 0 { 255 } else { f }).collect::<Vec<u8>>()),
+        })
+        .to_string()
     }
 }
 
@@ -130,13 +176,21 @@ pub(crate) fn sources() -> Vec<(Ptr, String)> {
     SOURCES.lock().unwrap().iter().map(|(s, _)| (*s as Ptr, name_of(*s))).collect()
 }
 
-/// The Puppet source called `name` ("" = the first), and its OBS name
-fn find(name: &str) -> Option<(String, Shared)> {
+/// The Puppet source called `name` ("" = the first), its OBS name and parts
+/// map, and figure 0; or the Character called `name`: the Puppet it's drawn
+/// in, its map, and its figure there
+fn find(name: &str) -> Option<(String, Shared, u8)> {
     let sources = SOURCES.lock().unwrap().clone();
     if name.is_empty() {
-        return sources.first().map(|(s, m)| (name_of(*s), m.clone()));
+        return sources.first().map(|(s, m)| (name_of(*s), m.clone(), 0));
     }
-    sources.into_iter().find(|(s, _)| name_of(*s) == name).map(|(s, m)| (name_of(s), m))
+    if let Some((s, m)) = sources.iter().find(|(s, _)| name_of(*s) == name) {
+        return Some((name_of(*s), m.clone(), 0));
+    }
+    sources.into_iter().find_map(|(s, m)| {
+        let figure = m.lock().unwrap().as_ref()?.figure_of(name)?;
+        Some((name_of(s), m, figure))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +210,7 @@ pub type ProcFn = unsafe extern "C" fn(Ptr, *mut Calldata);
 
 const PARTS_DECL: &CStr = c"void theater_puppet_parts(in string source, out string json)";
 const PART_AT_DECL: &CStr = c"void theater_puppet_part_at(in string source, in float x, in float y, out string part)";
+const FIGURES_DECL: &CStr = c"void theater_puppet_figures(in string source, out string json)";
 
 /// Registers the procedures. Call from obs_module_load.
 pub fn register_procs() {
@@ -168,8 +223,9 @@ pub fn register_procs() {
         }
         (api.proc_handler_add)(handler, PARTS_DECL.as_ptr(), parts_proc, std::ptr::null_mut());
         (api.proc_handler_add)(handler, PART_AT_DECL.as_ptr(), part_at_proc, std::ptr::null_mut());
+        (api.proc_handler_add)(handler, FIGURES_DECL.as_ptr(), figures_proc, std::ptr::null_mut());
     }
-    crate::log("[Puppet] 🔗 Registered theater_puppet_parts / theater_puppet_part_at");
+    crate::log("[Puppet] 🔗 Registered theater_puppet_parts / theater_puppet_part_at / theater_puppet_figures");
 }
 
 pub(crate) fn get_string(cd: *mut Calldata, name: &CStr) -> String {
@@ -196,9 +252,10 @@ pub(crate) fn set_string(cd: *mut Calldata, name: &CStr, value: &str) {
 
 unsafe extern "C" fn parts_proc(_data: Ptr, cd: *mut Calldata) {
     let json = std::panic::catch_unwind(|| {
-        let (name, map) = find(&get_string(cd, c"source"))?;
+        let asked = get_string(cd, c"source");
+        let (host, map, figure) = find(&asked)?;
         let map = map.lock().unwrap();
-        map.as_ref().map(|m| m.json(&name))
+        map.as_ref().map(|m| m.json(if figure == 0 { &host } else { &asked }, figure, &host))
     })
     .ok()
     .flatten()
@@ -208,15 +265,28 @@ unsafe extern "C" fn parts_proc(_data: Ptr, cd: *mut Calldata) {
 
 unsafe extern "C" fn part_at_proc(_data: Ptr, cd: *mut Calldata) {
     let part = std::panic::catch_unwind(|| {
-        let (_, map) = find(&get_string(cd, c"source"))?;
+        let (_, map, figure) = find(&get_string(cd, c"source"))?;
         let (x, y) = (get_float(cd, c"x") as f32, get_float(cd, c"y") as f32);
         let map = map.lock().unwrap();
-        map.as_ref()?.part_at(x, y)
+        map.as_ref()?.part_at(figure, x, y)
     })
     .ok()
     .flatten()
     .unwrap_or("");
     set_string(cd, c"part", part);
+}
+
+unsafe extern "C" fn figures_proc(_data: Ptr, cd: *mut Calldata) {
+    let json = std::panic::catch_unwind(|| {
+        let (name, map, figure) = find(&get_string(cd, c"source"))?;
+        let map = map.lock().unwrap();
+        // A Puppet's (a Character has no map of its own)
+        map.as_ref().filter(|_| figure == 0).map(|m| m.figures_json(&name))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "{}".into());
+    set_string(cd, c"json", &json);
 }
 
 /// The parts map coloured, for checking it (snapshot.rs): parts.png
@@ -234,7 +304,7 @@ pub fn save_png(map: &PartMap) {
     }
     let path = crate::config_dir().join("parts.png");
     match image::save_buffer(&path, &rgba, p.width, p.height, image::ExtendedColorType::Rgba8) {
-        Ok(()) => crate::log(&format!("[Puppet] 📸 Parts map saved: {}  {}", path.display(), map.json(""))),
+        Ok(()) => crate::log(&format!("[Puppet] 📸 Parts map saved: {}  {}", path.display(), map.json("", 0, ""))),
         Err(e) => crate::log(&format!("[Puppet] ⚠️ Parts map: {e}")),
     }
 }
@@ -247,17 +317,40 @@ mod tests {
     fn boxes_and_points_are_in_the_source_pixels() {
         // A 4x2 map of an 16x8 source: head top left, torso below it
         let ids = vec![2, 2, 0, 0, 1, 1, 1, 0];
-        let map = PartMap { pixels: PartPixels { width: 4, height: 2, ids }, width: 16, height: 8 };
-        assert_eq!(map.part_at(1.0, 1.0), Some("head"));
-        assert_eq!(map.part_at(10.0, 5.0), Some("torso"));
-        assert_eq!(map.part_at(14.0, 1.0), None);
-        assert_eq!(map.part_at(-1.0, 1.0), None);
-        let boxes = map.boxes();
+        let map = PartMap { pixels: PartPixels { width: 4, height: 2, ids, figure: vec![0; 8], characters: vec![] }, width: 16, height: 8, characters: vec![] };
+        assert_eq!(map.part_at(0, 1.0, 1.0), Some("head"));
+        assert_eq!(map.part_at(0, 10.0, 5.0), Some("torso"));
+        assert_eq!(map.part_at(0, 14.0, 1.0), None);
+        assert_eq!(map.part_at(0, -1.0, 1.0), None);
+        let boxes = map.boxes(0);
         let head = boxes.iter().find(|(n, _)| *n == "head").unwrap().1;
         assert_eq!((head.x, head.y, head.w, head.h), (0.0, 0.0, 8.0, 4.0));
         assert_eq!((head.cx, head.cy), (4.0, 2.0));
         let torso = boxes.iter().find(|(n, _)| *n == "torso").unwrap().1;
         assert_eq!((torso.x, torso.w, torso.cx), (0.0, 12.0, 6.0));
-        assert!(map.json("Puppet").contains("\"head\""));
+        assert!(map.json("Puppet", 0, "Puppet").contains("\"head\""));
+    }
+
+    #[test]
+    fn a_character_has_its_own_parts() {
+        // The avatar on the left, the Character "Friend" (figure 1) on the right
+        let ids = vec![2, 0, 0, 2, 1, 0, 0, 1];
+        let figure = vec![0, 0, 0, 1, 0, 0, 0, 1];
+        let map = PartMap { pixels: PartPixels { width: 4, height: 2, ids, figure, characters: vec![] }, width: 16, height: 8, characters: vec!["Friend".into()] };
+        assert_eq!(map.figure_of("Friend"), Some(1));
+        assert_eq!(map.figure_of("Other"), None);
+        // Each its own parts, never the other's
+        assert_eq!(map.part_at(0, 1.0, 1.0), Some("head"));
+        assert_eq!(map.part_at(1, 1.0, 1.0), None);
+        assert_eq!(map.part_at(1, 14.0, 1.0), Some("head"));
+        assert_eq!(map.part_at(0, 14.0, 1.0), None);
+        let head = map.boxes(1).into_iter().find(|(n, _)| *n == "head").unwrap().1;
+        assert_eq!((head.x, head.w), (12.0, 4.0));
+        let own: serde_json::Value = serde_json::from_str(&map.json("Puppet", 0, "Puppet")).unwrap();
+        assert_eq!(own["characters"], serde_json::json!(["Friend"]));
+        let friend: serde_json::Value = serde_json::from_str(&map.json("Friend", 1, "Puppet")).unwrap();
+        assert_eq!((friend["source"].as_str(), friend["in"].as_str()), (Some("Friend"), Some("Puppet")));
+        let figures: serde_json::Value = serde_json::from_str(&map.figures_json("Puppet")).unwrap();
+        assert_eq!(crate::thumbs::base64_decode(figures["figure"].as_str().unwrap()), vec![255, 0, 0, 1, 255, 0, 0, 1]);
     }
 }

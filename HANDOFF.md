@@ -279,6 +279,13 @@ MediaPipe notes:
   Control Panel's module format, not the network protocol), deployed to
   `data\control-panel\`, loaded from the Panel's Modules tab. It calls the
   procedure through the Panel's `obs_call_proc` bridge.
+- **Characters as targets**: the parts map's green channel says whose each
+  pixel is (0 the avatar, k the k-th Character drawn, `Gpu::figure_ids`);
+  `theater_puppet_figures` hands it to Scene, which shares a Puppet's scan
+  out into one mask per Character (Scene's `puppet_parts::Figures`,
+  `tracker::scan_rgba_split`). `theater_puppet_parts` / `part_at` and
+  `theater_puppet_command` take a Character's name too ("" still means
+  the Puppets only).
 - **Theater Scene**: the "🎭 Puppet" redeem type (`Trust/src/puppet_redeem.rs`,
   branch `puppet-body-parts`), a form in the Studio's redeem editor; its text
   settings take the redeem's wildcards.

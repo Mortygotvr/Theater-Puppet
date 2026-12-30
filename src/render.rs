@@ -224,6 +224,8 @@ struct Params {
     outline_boil: Ptr,
     time: Ptr,
     glb_fade: Ptr,
+    /// The parts map's figure (0 the avatar, 1… a Character)
+    figure: Ptr,
     block_size: Ptr,
     tile_map: Ptr,
     uv_place: Ptr,
@@ -357,6 +359,7 @@ impl Shader {
             outline_boil: p("outline_boil"),
             time: p("time"),
             glb_fade: p("glb_fade"),
+            figure: p("figure"),
             block_size: p("block_size"),
             tile_map: p("tile_map"),
             uv_place: p("uv_place"),
@@ -838,6 +841,8 @@ struct Draw<'a> {
     tile: [f32; 4],
     mix: f32,
     place: [f32; 4],
+    /// Which figure it is in the parts map: 0 the avatar, 1… each Character
+    figure: f32,
 }
 
 /// A mesh's palette for its next draw (`param`: the shader's `bones`).
@@ -991,6 +996,8 @@ struct PartsStage {
     surface: Option<(Ptr, u32, u32)>,
     /// Staged last frame, to read this one (no wait on the GPU)
     pending: bool,
+    /// The Characters in it as it was staged (figure 1, 2…)
+    figures: Vec<u64>,
     last: Option<std::time::Instant>,
 }
 
@@ -1004,6 +1011,10 @@ pub struct PartPixels {
     pub width: u32,
     pub height: u32,
     pub ids: Vec<u8>,
+    /// Each pixel's figure: 0 the avatar (or nothing), k the Character
+    /// `characters[k - 1]` (its prefab id)
+    pub figure: Vec<u8>,
+    pub characters: Vec<u64>,
 }
 
 /// Where the camera looks from, set in the source's properties
@@ -1656,14 +1667,16 @@ impl Gpu {
                     let mut linesize = 0u32;
                     if (api.gs_stagesurface_map)(surface, &mut data, &mut linesize) {
                         let mut ids = vec![0u8; (w * h) as usize];
+                        let mut figure = vec![0u8; (w * h) as usize];
                         for y in 0..h as usize {
                             let row = data.add(y * linesize as usize);
                             for x in 0..w as usize {
                                 ids[y * w as usize + x] = *row.add(x * 4);
+                                figure[y * w as usize + x] = *row.add(x * 4 + 1);
                             }
                         }
                         (api.gs_stagesurface_unmap)(surface);
-                        out = Some(PartPixels { width: w, height: h, ids });
+                        out = Some(PartPixels { width: w, height: h, ids, figure, characters: stage.figures.clone() });
                     }
                 }
             }
@@ -1721,6 +1734,7 @@ impl Gpu {
             if let (false, Some((surface, _, _))) = (texture.is_null(), stage.surface) {
                 (api.gs_stage_texture)(surface, texture);
                 stage.pending = true;
+                stage.figures = self.figure_ids();
             }
         }
         out
@@ -2037,6 +2051,20 @@ impl Gpu {
         }
     }
 
+    /// The Characters drawn in the picture (their prefab ids, source.rs's
+    /// character_id: the top bit set, the next clear), in the order of their
+    /// figures in the parts map (1, 2…), at most 254
+    fn figure_ids(&self) -> Vec<u64> {
+        let is_character = |id: u64| id >> 63 == 1 && (id >> 62) & 1 == 0;
+        let mut ids: Vec<u64> = Vec::new();
+        for (id, _, _, shows) in &self.prefabs.shown {
+            if is_character(*id) && *shows > 0.0 && !ids.contains(id) && ids.len() < 254 {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+
     /// Draws the meshes whose material `wanted`, with `technique`
     unsafe fn pass(&self, shader: &Shader, values: &FrameValues, technique: &std::ffi::CStr, wanted: impl Fn(&Material) -> bool) {
         unsafe { self.pass_where(shader, values, technique, |m, _| wanted(m)) }
@@ -2089,14 +2117,21 @@ impl Gpu {
                 mix,
                 // Where its UVs are placed now (its tile): undone for the other maps
                 place: *uv_now.get(i).unwrap_or(&m.uv),
+                figure: 0.0,
             });
         }
-        // The prefabs, after (not body parts to hit: not in the parts map)
+        // The prefabs, after. In the parts map only the Characters, each
+        // its own figure (a prefab or a Character's controller is no body part to hit)
         let own_colors = self.own_colors.lock().unwrap().clone();
-        if technique != c"Parts" {
+        let figures = self.figure_ids();
+        {
             for (id, key, meshes, shows) in &self.prefabs.shown {
                 let Some((textures, materials)) = self.prefabs.looks.get(key) else { continue };
                 if *shows <= 0.0 {
+                    continue;
+                }
+                let figure = figures.iter().position(|f| f == id).map_or(0.0, |k| (k + 1) as f32);
+                if technique == c"Parts" && figure == 0.0 {
                     continue;
                 }
                 // A Puppet Character's own colours, a prefab the Puppet's
@@ -2118,6 +2153,7 @@ impl Gpu {
                         tile: [1.0, 1.0, 0.0, 0.0],
                         mix: 1.0,
                         place: m.uv,
+                        figure,
                     });
                 }
             }
@@ -2167,6 +2203,7 @@ impl Gpu {
             self.set_material(shader, d.recoloured.as_ref().unwrap_or(d.material), d.textures);
             self.set_gradient(shader, d.material, d.look, d.rest);
             (api.gs_effect_set_float)(p.glb_fade, d.shows.min(1.0));
+            (api.gs_effect_set_float)(p.figure, d.figure / 255.0);
             (api.gs_effect_set_vec4)(p.tile_map, &d.tile);
             (api.gs_effect_set_float)(p.tile_mix, d.mix);
             (api.gs_effect_set_vec4)(p.uv_place, &d.place);

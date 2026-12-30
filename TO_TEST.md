@@ -3,6 +3,20 @@
 What's built but not yet tried live, newest first. Tick it (or tell Claude
 what went wrong) and it comes off the list.
 
+## 🎯 Each Character its own target in Theater Scene (with Scene's build of the same day)
+- [ ] A Puppet with a Character drawn in it: a redeem's Target list shows
+      the Character under its Puppet (↳ name) while it's drawn.
+- [ ] A throw aimed at the Character lands on it, and the hit names the
+      Character (not the Puppet). Its Part list works (head, hands…).
+- [ ] A throw aimed at the Puppet lands on the Puppet's own avatar only;
+      the Character's pixels aren't part of the Puppet's mask any more.
+- [ ] An impact reaction's Puppet animation on a Character plays on that
+      Character, not on every Puppet.
+- [ ] A 🎭 Puppet redeem with the Character's name as Puppet source drives
+      that Character (animation, shape key, GLB…).
+- [ ] The Character going offline: its target goes from the list and
+      nothing is left hitting where it stood.
+
 ## ⚡ Lighter Puppet (the GPU skins the avatars, each pixel worked out once)
 - [ ] Nothing looks different, close up too: hair over the face, layered
       clothes, lashes and other cut-out parts, the glass dome, where two

@@ -3,7 +3,8 @@
 //! procedure:
 //!
 //! `theater_puppet_command(in string args, out string json)`, `args` being
-//! JSON with an `action`. `source` names a Puppet ("" or none: every one);
+//! JSON with an `action`. `source` names a Puppet ("" or none: every one),
+//! or a Puppet Character (drawn in a Puppet's picture; never in "");
 //! `glb` is which of its GLBs: 0 the avatar, 1, 2… its "Also draw" ones, or a
 //! file's name (without .glb).
 //!
@@ -74,7 +75,8 @@
 //!   `plane_clear` {source, name?}: those planes (all of them) go.
 //!
 //! It answers `{"ok", "error"?, "puppets"?, "previews"?, "settings"?}`;
-//! each of `puppets` says whether it's on screen (`showing`).
+//! each of `puppets` says whether it's on screen (`showing`), and whether
+//! it's a Character (`character`, listed after the Puppets).
 
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex};
@@ -476,6 +478,12 @@ pub fn remove_source(source: Ptr) {
 }
 
 const DECL: &CStr = c"void theater_puppet_command(in string args, out string json)";
+
+/// A source's OBS name
+fn source_name(source: Ptr) -> String {
+    let p = unsafe { (obs::api().obs_source_get_name)(source) };
+    if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
+}
 
 /// Registers the procedure. Call from obs_module_load.
 pub fn register() {
@@ -914,13 +922,21 @@ fn stop_colour_effects(r: &mut Remote, fade: f32) {
 pub fn answer(args: &str) -> String {
     let args: Value = serde_json::from_str(args).unwrap_or(json!({}));
     let which = args.get("source").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    // The Puppets, then the Puppet Characters (drawn in a Puppet's picture:
+    // no parts map of their own). "" names every Puppet, not the Characters;
+    // a Character by its name
     let names = crate::parts::sources();
     let all = SOURCES.lock().unwrap().clone();
+    let is_puppet = |s: usize| names.iter().any(|(p, _)| *p as usize == s);
     let puppets: Vec<(Ptr, String, Shared)> = all
-        .into_iter()
-        .filter_map(|(s, r)| names.iter().find(|(p, _)| *p as usize == s).map(|(p, n)| (*p, n.clone(), r)))
+        .iter()
+        .filter(|(s, _)| is_puppet(*s))
+        .chain(all.iter().filter(|(s, _)| !is_puppet(*s)))
+        .map(|(s, r)| (*s as Ptr, source_name(*s as Ptr), r.clone()))
+        .filter(|(_, n, _)| !n.is_empty())
         .collect();
-    let targets: Vec<&(Ptr, String, Shared)> = puppets.iter().filter(|(_, n, _)| which.is_empty() || *n == which).collect();
+    let targets: Vec<&(Ptr, String, Shared)> =
+        puppets.iter().filter(|(s, n, _)| if which.is_empty() { is_puppet(*s as usize) } else { *n == which }).collect();
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
     // The animations library (Configuration → 🎬 Animations): every Puppet's
     match action {
@@ -1071,6 +1087,7 @@ pub fn answer(args: &str) -> String {
                 json!({
                     "source": name,
                     "showing": showing,
+                    "character": !is_puppet(*source as usize),
                     "glbs": r.glbs.iter().enumerate().map(|(i, g)| json!({ "index": i, "name": g.name, "keys": g.keys, "visible": !r.is_hidden(i), "group": group_of(&r.groups, r.slot(i)),
                         "materials": g.materials, "tiles": g.tiles.iter().map(|t| t.name.clone()).collect::<Vec<_>>(), "tile_sets": tile_sets(g),
                         "tiles_on": r.tiles.iter().filter(|t| t.layer == i).map(|t| if t.name.is_empty() { t.grid.map(|(c, rr, cell)| format!("{}x{} cell {cell}", c, rr)).unwrap_or_default() } else { t.name.clone() }).collect::<Vec<_>>() })).collect::<Vec<_>>(),

@@ -29,6 +29,8 @@ uniform float outline_boil;
 uniform float time;
 // How much of its GLB shows (0â€“1): below 1 it dissolves, pixel by pixel
 uniform float glb_fade;
+// The parts map's figure, over 255: 0 the avatar, 1, 2... each Character in its picture
+uniform float figure;
 // Big pixels (a style's `pixels`): how big, in metres on the body (0: none)
 uniform float block_size;
 // A tile crossfading (remote.rs): the tile before, where the UVs' tile maps
@@ -656,7 +658,7 @@ float4 PSOutline(VertOut v) : TARGET
 }
 
 // The parts map for Theater Scene (parts.rs): each pixel's body part + 1
-// in red (0 = nothing there). Each vertex has one channel per part (1 for
+// in red (0 = nothing there), its figure in green (`figure`). Each vertex has one channel per part (1 for
 // its own): across a triangle the strongest channel is always one of its
 // corners' parts, never one in between
 struct PartOut {
@@ -693,7 +695,7 @@ float4 PSParts(PartOut v) : TARGET
 	if (v.p1.w > best) { best = v.p1.w; id = 7.0; }
 	if (v.p2.x > best) { best = v.p2.x; id = 8.0; }
 	if (v.p2.y > best) { best = v.p2.y; id = 9.0; }
-	return float4((id + 1.0) / 255.0, 0.0, 0.0, 1.0);
+	return float4((id + 1.0) / 255.0, figure, 0.0, 1.0);
 }
 
 technique Parts

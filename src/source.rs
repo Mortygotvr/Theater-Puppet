@@ -58,6 +58,16 @@ fn character_id(data: usize) -> u64 {
     (1u64 << 63) | data as u64
 }
 
+/// The source name of the Character whose prefab id is `id` (character_id)
+fn character_name(id: u64) -> Option<String> {
+    if id >> 63 != 1 || (id >> 62) & 1 == 1 {
+        return None;
+    }
+    let data = (id & !(1u64 << 63)) as usize;
+    let list = PUPPETS.lock().unwrap();
+    list.contains(&data).then(|| get_string_of(unsafe { &*(data as *const Puppet) }.source))
+}
+
 /// The prefab id of the controller (or desk) a Character holds
 fn character_prop_id(data: usize) -> u64 {
     (1u64 << 63) | (1u64 << 62) | data as u64
@@ -2958,7 +2968,9 @@ unsafe extern "C" fn video_render(data: Ptr, _effect: Ptr) {
         }
         // The body parts map, for Theater Scene
         if let Some(pixels) = g.parts(width, height, view, s) {
-            let map = crate::parts::PartMap { pixels, width, height };
+            // (its Characters' names: Scene gives each its own mask)
+            let characters = pixels.characters.iter().map(|&id| character_name(id).unwrap_or_default()).collect();
+            let map = crate::parts::PartMap { pixels, width, height, characters };
             if crate::snapshot::parts_wanted() {
                 crate::parts::save_png(&map);
             }
