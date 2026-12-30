@@ -754,6 +754,7 @@ fn link_apply(puppet: &Puppet, data: Ptr, settings: Ptr) {
     } else {
         let password = get_string(settings, S_LINK_PASSWORD);
         let password = if allowed && crate::link::password_ok(&password) { password } else { String::new() };
+        crate::link::send_as(puppet.source as usize);
         crate::link::send_auto(key, &url, &password);
     }
 }
@@ -882,6 +883,7 @@ unsafe extern "C" fn link_join_clicked(_props: Ptr, _button: Ptr, data: Ptr) -> 
             } else if !direct && !consented(settings) {
                 "⚠️ tick \"I understand\" first".to_string()
             } else {
+                crate::link::send_as(puppet.source as usize);
                 match crate::link::join_start(url, code) {
                     Ok(()) => String::new(),
                     Err(e) => format!("⚠️ {e}"),

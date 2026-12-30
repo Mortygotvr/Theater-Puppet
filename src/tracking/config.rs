@@ -63,6 +63,11 @@ pub fn set_own(key: usize, own: Option<OwnAssign>) -> bool {
     before.filter(|o| *o != OwnAssign::default()) != own.filter(|o| *o != OwnAssign::default())
 }
 
+/// Source `key`'s own picks (none: every Puppet's)
+pub fn own(key: usize) -> OwnAssign {
+    OWN.lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, o)| *o).unwrap_or_default()
+}
+
 /// Every assignment a Puppet goes by: every Puppet's, and each one's own over it
 pub fn assigns_in_use(all: &Assign) -> Vec<Assign> {
     std::iter::once(*all).chain(OWN.lock().unwrap().iter().map(|(_, o)| o.over(all))).collect()

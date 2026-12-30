@@ -1250,6 +1250,11 @@ fn receive(socket: &UdpSocket, token: u64, friend: SocketAddr, stop: &AtomicBool
     let mut heard = Instant::now();
     let mut kept = Instant::now();
     let mut last_seq = 0u32;
+    // (what the frames hold, said in the status when it changes; the
+    // status's first part kept)
+    let base = status.lock().unwrap().clone();
+    let mut said = String::new();
+    let mut looked = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         if kept.elapsed() >= Duration::from_secs(1) {
             kept = Instant::now();
@@ -1268,6 +1273,14 @@ fn receive(socket: &UdpSocket, token: u64, friend: SocketAddr, stop: &AtomicBool
             KIND_FRAME if seq > last_seq || last_seq.wrapping_sub(seq) > u32::MAX / 2 => {
                 last_seq = seq;
                 if let Some(f) = unpack(body) {
+                    if looked.elapsed() >= Duration::from_secs(1) {
+                        looked = Instant::now();
+                        let now = holds(&f);
+                        if now != said {
+                            set(status, format!("{base} (receiving: {now})"));
+                            said = now;
+                        }
+                    }
                     *frame.lock().unwrap() = Some((f, Instant::now()));
                 }
             }
@@ -1304,6 +1317,37 @@ fn join_run(url: &str, code: &str, stop: &AtomicBool, status: &Mutex<String>, co
     send(&socket, token, host, stop, status)
 }
 
+/// The Theater Puppet source sending (its address): its own input picks
+/// choose what's sent, as they choose what moves it
+static SENDING_AS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The Theater Puppet source whose tracking is sent
+pub fn send_as(source: usize) {
+    SENDING_AS.store(source, Ordering::SeqCst);
+}
+
+/// What's in a frame, as the Character's "Now" says it ("nothing" when empty)
+fn holds(f: &Frame) -> String {
+    let s = &f.snapshot;
+    let mut parts = Vec::new();
+    if s.shapes.is_some() || s.eye_shapes.is_some() {
+        parts.push("face");
+    }
+    if s.head_turn.is_some() || s.head_position.is_some() {
+        parts.push("head");
+    }
+    if s.left_hand.is_some() || s.right_hand.is_some() || s.controller.is_some() || s.desk.is_some() {
+        parts.push("hands");
+    }
+    if s.hips.is_some() || s.left_foot.is_some() || s.right_foot.is_some() {
+        parts.push("body");
+    }
+    if f.mouth.is_some_and(|(open, _)| open > 0.0) {
+        parts.push("voice");
+    }
+    if parts.is_empty() { "nothing yet: is their tracking on?".into() } else { parts.join(", ") }
+}
+
 /// The friend's side, connected: what this Puppet tracks, 30 times a second
 fn send(socket: &UdpSocket, token: u64, to: SocketAddr, stop: &AtomicBool, status: &Mutex<String>) -> Result<(), String> {
     let mut seq = 1u32;
@@ -1318,8 +1362,10 @@ fn send(socket: &UdpSocket, token: u64, to: SocketAddr, stop: &AtomicBool, statu
                 next = Instant::now() + every;
             }
             let config = crate::tracking::config::get();
+            // (as the sending Puppet's own picks say, over every Puppet's)
+            let assign = crate::tracking::config::own(SENDING_AS.load(Ordering::SeqCst)).over(&config.assign);
             let frame = Frame {
-                snapshot: crate::tracking::snapshot(&config.assign),
+                snapshot: crate::tracking::snapshot(&assign),
                 mouth: crate::lipsync::mouth().map(|m| (m.open, m.vowels)),
                 user_height: config.user_height,
                 mirror: config.mirror,
