@@ -61,14 +61,16 @@ Set up once: put `meeting-point/Code.gs` on Google Drive as described in
 - [ ] By Discord and a password (the meeting point redeployed with the new
       Code.gs first): both sides have 💬 Discord voice on with the call's
       channel id. On the Character: the friend's Discord user ID and a
-      password. On the friend's Theater Puppet: Streamer 1's Discord user ID
-      (the streamer's) and the same password. "Now" says it waits for them
-      to join the call; once both are in, it connects by itself.
+      password. On the friend's Theater Puppet: only the same password (no
+      streamer IDs). "Now" says it waits for them to join the call; once
+      both are in, it connects by itself.
+- [ ] Two streamers, each with a Character naming the same friend and the
+      same password: the friend's one Puppet sends to both, nothing more to
+      type. Its "Now" names each streamer.
 - [ ] The friend leaves the call: it stops; they come back: it connects
       again, no code. The friend's OBS restarts: it connects again.
 - [ ] A wrong password on one side: it never connects, and says "the same
       password on both sides?". ⏹ Stop, then "▶ Connect by itself again".
-- [ ] Filling Streamer 1 brings a Streamer 2 pair.
 
 ## 📏 Size
 - [ ] Theater Puppet → 📏 Size at 50% and 200%: the avatar shrinks and grows

@@ -535,18 +535,21 @@ impl Session {
 }
 
 /// One streamer the friend sends to: by a join code (its name the code), or
-/// by itself ("auto:<their Discord id>", from the Puppet source `owner`)
+/// by itself ("tag:<their Character's tag>", from the Puppet source `owner`)
 struct Join {
     name: String,
     owner: usize,
     session: Session,
+    /// (by itself: the secret tags are made with, to name the streamer)
+    tags: [u8; 32],
 }
 
 impl Join {
-    /// As shown: the code, or the streamer's Discord name
+    /// As shown: the code, or the streamer's Discord name (the one in the
+    /// call whose tag it is)
     fn label(&self) -> String {
-        match self.name.strip_prefix("auto:") {
-            Some(id) => crate::discord::name(id).unwrap_or_else(|| id.to_string()),
+        match self.name.strip_prefix("tag:") {
+            Some(tag) => crate::discord::people().into_iter().find(|(id, _)| receiver_tag(&self.tags, id) == tag).map(|(_, n)| n).unwrap_or_else(|| "a streamer".into()),
             None => self.name.clone(),
         }
     }
@@ -635,7 +638,7 @@ pub fn join_start(url: String, code: String) -> Result<(), String> {
         if joins.len() >= MAX_JOINS {
             return Err(format!("already sending to {MAX_JOINS} streamers: stop first"));
         }
-        joins.push(Join { name, owner: 0, session });
+        joins.push(Join { name, owner: 0, session, tags: [0; 32] });
     }
     let ended = stop.clone();
     thread::Builder::new()
@@ -677,6 +680,9 @@ pub fn join_connected() -> usize {
 
 /// OBS unloading the plugin: every session told to stop
 pub fn stop_all() {
+    for x in SENDERS.lock().unwrap().drain(..) {
+        x.stop.store(true, Ordering::SeqCst);
+    }
     join_stop();
     if let Some(m) = HOSTS.lock().unwrap().as_mut() {
         for (_, s) in m.drain() {
@@ -686,13 +692,16 @@ pub fn stop_all() {
 }
 
 // ---------------------------------------------------------------------------
-// By Discord and a password: no code. A Character names its friend's Discord
-// id, the friend names the streamer's, both the same password; each side
-// waits at the meeting point (every ROOM_EVERY) only while the other is in
-// the Discord call Puppet listens to, and connects again by itself after a
-// drop. The meeting point knows them by a room made from the ids and the
-// password, stretched: it never sees either, and can't make the session's
-// token (from a secret it never sees, and both sides' nonces)
+// By Discord and a password: no code. The friend sending gives only a
+// password: their Puppet sends to every Character that names them (their
+// Discord id) with that password, as many as come. A Character waits at the
+// meeting point (every ROOM_EVERY) while its friend is in the Discord call,
+// and lists itself in its friend's "sender room" (made from the friend's id
+// and the password) under a tag of its own; the friend's Puppet reads that
+// list and meets each tag in a room of its own (the tag, the friend's id,
+// the password), as before. The meeting point sees only rooms and tags made
+// from those, stretched: never an id or the password, and it can't make a
+// session's token (from a secret it never sees, and both sides' nonces)
 
 /// How often a side waiting asks the meeting point (it runs on its owner's
 /// free Google allowance)
@@ -722,6 +731,23 @@ fn room_keys(streamer: &str, friend: &str, password: &str) -> (String, [u8; 32])
         base = Sha256::digest(base).into();
     }
     (hex(&hmac(&base, b"room")), hmac(&base, b"secret"))
+}
+
+/// A sender's Discord id and password made into (their sender room, where
+/// Characters list themselves; the secret their tags are made with)
+fn sender_keys(sender: &str, password: &str) -> (String, [u8; 32]) {
+    use sha2::{Digest, Sha256};
+    let mut base: [u8; 32] = Sha256::digest(format!("theater-puppet-sender-v1\0{sender}\0{password}")).into();
+    for _ in 0..100_000 {
+        base = Sha256::digest(base).into();
+    }
+    (hex(&hmac(&base, b"sender room")), hmac(&base, b"tags"))
+}
+
+/// A Character's tag in its friend's sender room: from this PC's Discord id
+/// (the meeting point never sees it), 32 hex digits
+fn receiver_tag(tags: &[u8; 32], me: &str) -> String {
+    hex(&hmac(tags, format!("tag\0{me}").as_bytes()))[..32].to_string()
 }
 
 /// A session's token: from the secret and both sides' nonces
@@ -764,13 +790,13 @@ fn wait_for_call(other: &str, stop: &AtomicBool, status: &Mutex<String>) -> Opti
 }
 
 /// The meeting point's answer for a room: the other side's (address, its
-/// own network's, nonce), asked every ROOM_EVERY while `other` is in the
-/// call. None: they left, or stopped
-fn room_wait(url: &str, action: &str, params: &[(&str, &str)], other: &str, stop: &AtomicBool, status: &Mutex<String>, waiting: &str) -> Result<Option<(String, String, String)>, String> {
+/// own network's, nonce), asked every ROOM_EVERY while `present` (the other
+/// side in the call, or still listed). None: they left, or stopped
+fn room_wait(url: &str, action: &str, params: &[(&str, &str)], present: &dyn Fn() -> bool, stop: &AtomicBool, status: &Mutex<String>, waiting: &str) -> Result<Option<(String, String, String)>, String> {
     let (addr, local, their_nonce) = if action == "room_host" { ("friend", "friend_local", "friend_nonce") } else { ("host", "host_local", "host_nonce") };
     let mut last = Instant::now() - ROOM_EVERY;
     loop {
-        if stop.load(Ordering::SeqCst) || !crate::discord::online(other) {
+        if stop.load(Ordering::SeqCst) || !present() {
             return Ok(None);
         }
         if last.elapsed() >= ROOM_EVERY {
@@ -797,14 +823,17 @@ fn room_wait(url: &str, action: &str, params: &[(&str, &str)], other: &str, stop
 /// A Character's side: waits for its friend while they're in the call,
 /// connects, and again after a drop, until stopped
 fn room_host_run(url: &str, friend: &str, password: &str, stop: &AtomicBool, status: &Mutex<String>, frame: &Mutex<Option<(Frame, Instant)>>, connected: &AtomicBool) -> Result<(), String> {
-    let mut keys: Option<(String, String, [u8; 32])> = None;
+    // (their sender room: the same whoever this PC is)
+    let (sender_room, tags) = sender_keys(friend, password);
+    let mut keys: Option<(String, String, String, [u8; 32])> = None;
     loop {
         let Some((me, name)) = wait_for_call(friend, stop, status) else { return Ok(()) };
         if keys.as_ref().is_none_or(|(m, ..)| *m != me) {
-            let (room, secret) = room_keys(&me, friend, password);
-            keys = Some((me.clone(), room, secret));
+            let tag = receiver_tag(&tags, &me);
+            let (room, secret) = room_keys(&tag, friend, password);
+            keys = Some((me.clone(), tag, room, secret));
         }
-        let (_, room, secret) = keys.clone().unwrap();
+        let (_, tag, room, secret) = keys.clone().unwrap();
         let socket = bind(0).map_err(|e| e.to_string())?;
         set(status, "asking where this PC is on the internet…");
         let (public, local) = match where_we_are(&socket) {
@@ -820,7 +849,7 @@ fn room_host_run(url: &str, friend: &str, password: &str, stop: &AtomicBool, sta
         let mine = nonce();
         let waiting = format!("{name} is in your call: waiting for their Puppet (the same password on both sides?)");
         set(status, waiting.as_str());
-        let found = room_wait(url, "room_host", &[("room", &room), ("addr", &public), ("local", &local), ("nonce", &mine)], friend, stop, status, &waiting)?;
+        let found = room_wait(url, "room_host", &[("room", &room), ("addr", &public), ("local", &local), ("nonce", &mine), ("sender", &sender_room), ("tag", &tag)], &|| crate::discord::online(friend), stop, status, &waiting)?;
         let Some((f, f_local, f_nonce)) = found else {
             let _ = ask(url, "room_done", &[("room", &room), ("nonce", &mine)]);
             if stop.load(Ordering::SeqCst) {
@@ -853,14 +882,24 @@ fn room_host_run(url: &str, friend: &str, password: &str, stop: &AtomicBool, sta
     }
 }
 
-/// The friend's side: waits for the streamer while they're in the call,
-/// connects and sends, and again after a drop, until stopped
-fn room_join_run(url: &str, streamer: &str, password: &str, stop: &AtomicBool, status: &Mutex<String>, connected: &AtomicBool) -> Result<(), String> {
+/// The friend's side, for one Character listed in their sender room (its
+/// `tag`): meets it while it's listed, connects and sends, and again after
+/// a drop, until stopped or no longer listed
+fn room_join_run(url: &str, tag: &str, password: &str, listed: &dyn Fn() -> bool, stop: &AtomicBool, status: &Mutex<String>, connected: &AtomicBool) -> Result<(), String> {
     let mut keys: Option<(String, String, [u8; 32])> = None;
     loop {
-        let Some((me, name)) = wait_for_call(streamer, stop, status) else { return Ok(()) };
+        if stop.load(Ordering::SeqCst) || !listed() {
+            return Ok(());
+        }
+        let Some(me) = crate::discord::me() else {
+            set(status, "waiting for Discord: turn on 💬 Discord voice in Puppet Configuration (and keep the Discord app open)");
+            if stopped_during(stop, Duration::from_secs(1)) {
+                return Ok(());
+            }
+            continue;
+        };
         if keys.as_ref().is_none_or(|(m, ..)| *m != me) {
-            let (room, secret) = room_keys(streamer, &me, password);
+            let (room, secret) = room_keys(tag, &me, password);
             keys = Some((me.clone(), room, secret));
         }
         let (_, room, secret) = keys.clone().unwrap();
@@ -877,9 +916,9 @@ fn room_join_run(url: &str, streamer: &str, password: &str, stop: &AtomicBool, s
             }
         };
         let mine = nonce();
-        let waiting = format!("{name} is in your call: waiting for their Puppet (the same password on both sides?)");
-        set(status, waiting.as_str());
-        let found = room_wait(url, "room_join", &[("room", &room), ("addr", &public), ("local", &local), ("nonce", &mine)], streamer, stop, status, &waiting)?;
+        let waiting = "a streamer's Character is waiting: meeting it…";
+        set(status, waiting);
+        let found = room_wait(url, "room_join", &[("room", &room), ("addr", &public), ("local", &local), ("nonce", &mine)], listed, stop, status, waiting)?;
         let Some((h, h_local, h_nonce)) = found else {
             if stop.load(Ordering::SeqCst) {
                 return Ok(());
@@ -890,14 +929,14 @@ fn room_join_run(url: &str, streamer: &str, password: &str, stop: &AtomicBool, s
         match punch(&socket, token, &addresses(&[&h, &h_local]), stop, status, Duration::from_secs(30)) {
             Ok(addr) => {
                 connected.store(true, Ordering::SeqCst);
-                set(status, format!("✅ connected: sending your tracking to {name}"));
+                set(status, "✅ connected: sending your tracking");
                 let lost = send(&socket, token, addr, stop, status).is_err();
                 connected.store(false, Ordering::SeqCst);
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
                 if lost {
-                    set(status, format!("lost {name}: connecting again while they're in your call"));
+                    set(status, "lost: connecting again while their Character waits");
                 }
             }
             Err(_) if stop.load(Ordering::SeqCst) => return Ok(()),
@@ -942,36 +981,121 @@ pub fn host_is_auto(key: usize) -> bool {
     HOSTS.lock().unwrap().as_ref().and_then(|m| m.get(&key)).is_some_and(|s| !s.params.is_empty())
 }
 
-/// The streamers a Puppet source (`owner`) sends to by itself: (their
-/// Discord id, the password). Those it no longer names stop; new ones start
-pub fn join_auto(owner: usize, url: &str, wanted: &[(String, String)]) {
-    let params = |id: &str, pw: &str| format!("{url}\0{id}\0{pw}");
-    let mut joins = JOINS.lock().unwrap();
-    joins.retain(|j| {
-        let keep = j.owner != owner || wanted.iter().any(|(id, pw)| j.session.params == params(id, pw) && !j.session.stop.load(Ordering::SeqCst));
-        if !keep {
+/// A Puppet source sending by itself (its password): its sender room read
+/// every ROOM_EVERY, a session for each Character listed there
+struct Sender {
+    owner: usize,
+    params: String,
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
+}
+static SENDERS: Mutex<Vec<Sender>> = Mutex::new(Vec::new());
+
+/// A Puppet source (`owner`) sends by itself to every Character naming this
+/// PC's Discord id with `password` ("" stops it); the same one running stays
+pub fn send_auto(owner: usize, url: &str, password: &str) {
+    let params = format!("{url}\0{password}");
+    {
+        let mut senders = SENDERS.lock().unwrap();
+        if senders.iter().any(|x| x.owner == owner && x.params == params && !x.stop.load(Ordering::SeqCst)) {
+            return;
+        }
+        senders.retain(|x| {
+            if x.owner == owner {
+                x.stop.store(true, Ordering::SeqCst);
+            }
+            x.owner != owner
+        });
+    }
+    // (its sessions end with it)
+    JOINS.lock().unwrap().retain(|j| {
+        if j.owner == owner {
             j.session.stop.store(true, Ordering::SeqCst);
         }
-        keep
+        j.owner != owner
     });
-    for (id, pw) in wanted {
-        let p = params(id, pw);
-        if joins.iter().any(|j| j.session.params == p) {
+    if password.is_empty() || url.is_empty() {
+        return;
+    }
+    let sender = Sender { owner, params, stop: Arc::new(AtomicBool::new(false)), status: Arc::new(Mutex::new("starting…".into())) };
+    let (stop, status) = (sender.stop.clone(), sender.status.clone());
+    SENDERS.lock().unwrap().push(sender);
+    let (url, password) = (url.to_string(), password.to_string());
+    thread::Builder::new()
+        .name("puppet link sender".into())
+        .spawn(move || {
+            if let Err(e) = sender_run(owner, &url, &password, &stop, &status) {
+                set(&status, format!("⚠️ {e}"));
+            }
+        })
+        .ok();
+}
+
+/// The Characters listed in the sender room now (by tag), shared with each one's session
+type Listed = Arc<Mutex<Vec<String>>>;
+
+fn sender_run(owner: usize, url: &str, password: &str, stop: &AtomicBool, status: &Mutex<String>) -> Result<(), String> {
+    let listed: Listed = Arc::new(Mutex::new(Vec::new()));
+    let mut keys: Option<(String, String, [u8; 32])> = None;
+    let mut last = Instant::now() - ROOM_EVERY;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(me) = crate::discord::me() else {
+            set(status, "waiting for Discord: turn on 💬 Discord voice in Puppet Configuration (and keep the Discord app open)");
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        if keys.as_ref().is_none_or(|(m, ..)| *m != me) {
+            let (room, tags) = sender_keys(&me, password);
+            keys = Some((me.clone(), room, tags));
+        }
+        let (_, room, tags) = keys.clone().unwrap();
+        if last.elapsed() >= ROOM_EVERY {
+            last = Instant::now();
+            match ask(url, "listeners", &[("sender", &room)]) {
+                Ok(v) => {
+                    let now: Vec<String> = v["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
+                    *listed.lock().unwrap() = now.clone();
+                    start_joins(owner, url, password, &now, &tags, &listed);
+                    let sending = JOINS.lock().unwrap().iter().filter(|j| j.owner == owner && j.session.connected.load(Ordering::SeqCst)).count();
+                    set(status, match sending {
+                        0 => "ready: sending to any streamer's Character that names your Discord ID with this password".to_string(),
+                        n => format!("sending to {n} streamer(s)"),
+                    });
+                }
+                Err(e) if e.contains("unknown action") => return Err(OLD_MEETING_POINT.into()),
+                Err(e) => set(status, format!("⚠️ {e} (trying again)")),
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A session for each tag listed that has none (those ended let go)
+fn start_joins(owner: usize, url: &str, password: &str, now: &[String], tags: &[u8; 32], listed: &Listed) {
+    let mut joins = JOINS.lock().unwrap();
+    joins.retain(|j| !(j.owner == owner && j.session.stop.load(Ordering::SeqCst)));
+    for tag in now {
+        let name = format!("tag:{tag}");
+        if joins.iter().any(|j| j.owner == owner && j.name == name) {
             continue;
         }
         if joins.len() >= MAX_JOINS {
             break;
         }
         let mut session = Session::new("starting…");
-        session.params = p;
+        session.params = tag.clone();
         let (stop, status, connected) = (session.stop.clone(), session.status.clone(), session.connected.clone());
-        joins.push(Join { name: format!("auto:{id}"), owner, session });
-        let (url, id, pw) = (url.to_string(), id.clone(), pw.clone());
+        joins.push(Join { name, owner, session, tags: *tags });
+        let (url, tag, password, listed) = (url.to_string(), tag.clone(), password.to_string(), listed.clone());
         let ended = stop.clone();
         thread::Builder::new()
-            .name("puppet link join by itself".into())
+            .name("puppet link send".into())
             .spawn(move || {
-                if let Err(e) = room_join_run(&url, &id, &pw, &stop, &status, &connected) {
+                let still = || listed.lock().unwrap().contains(&tag);
+                if let Err(e) = room_join_run(&url, &tag, &password, &still, &stop, &status, &connected) {
                     set(&status, format!("⚠️ {e}"));
                 }
                 connected.store(false, Ordering::SeqCst);
@@ -979,6 +1103,17 @@ pub fn join_auto(owner: usize, url: &str, wanted: &[(String, String)]) {
             })
             .ok();
     }
+}
+
+/// A Puppet source's 🌍 status: sending by itself, and each streamer's
+/// session (a line each)
+pub fn send_status(owner: usize) -> String {
+    [sender_status(owner), join_status()].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// A Puppet source's sending status ("" not sending by itself)
+pub fn sender_status(owner: usize) -> String {
+    SENDERS.lock().unwrap().iter().find(|x| x.owner == owner).map(|x| x.status.lock().unwrap().clone()).unwrap_or_default()
 }
 
 /// A join code: four letters and four digits (no letters that look alike)
@@ -1378,6 +1513,23 @@ mod tests {
         assert_eq!(t, room_token(&secret, "aa", "bb"));
         assert_ne!(t, room_token(&secret, "aa", "bc"));
         assert!(password_ok("12345678") && !password_ok("1234567"));
+    }
+
+    /// One sender room per sender and password; each Character its own tag
+    /// in it (the same each time, the meeting point's 32 hex digits), and so
+    /// a room of its own with the sender
+    #[test]
+    fn a_sender_room_lists_each_character() {
+        let (room, tags) = sender_keys("999", "hunter22");
+        assert_eq!(sender_keys("999", "hunter22").0, room);
+        assert_eq!(room.len(), 64);
+        assert_ne!(sender_keys("999", "hunter23").0, room);
+        let (a, b) = (receiver_tag(&tags, "111"), receiver_tag(&tags, "222"));
+        assert_eq!(a, receiver_tag(&tags, "111"));
+        assert_ne!(a, b);
+        assert!(a.len() == 32 && a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!a.contains("111"));
+        assert_ne!(room_keys(&a, "999", "hunter22").0, room_keys(&b, "999", "hunter22").0);
     }
 
     /// (The friend's sessions are every Puppet's: one test at a time uses them)

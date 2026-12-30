@@ -6,11 +6,14 @@
 // Then they connect PC to PC and this entry is deleted. Nothing is kept:
 // entries live in the script's cache and vanish after 5 minutes at most.
 //
-// Or by Discord and a password (no code): each side names the other's
-// Discord id and both the same password; their Puppets make a "room" from
-// them (64 hex digits: this script never sees the ids or the password). The
-// Character's side leaves its address in the room every 10 seconds while its
-// friend is in the Discord call; the friend's side finds it there.
+// Or by Discord and a password (no code): the friend sending gives only a
+// password; each Character names that friend's Discord id and the password.
+// From them the Puppets make a "sender room" (the friend's) and, for each
+// Character, a tag and a room of its own (hex digits: this script never sees
+// an id or the password). A Character leaves its address in its room every
+// 10 seconds while its friend is in the Discord call, and its tag in the
+// friend's sender room; the friend's Puppet reads the tags listed there and
+// finds each Character in its room.
 //
 // Setup: README.md next to this file.
 
@@ -32,7 +35,7 @@ function doGet(e) {
   try {
     switch (p.action) {
       case "hello":
-        return reply({ ok: true, owner: OWNER, version: 2 });
+        return reply({ ok: true, owner: OWNER, version: 3 });
 
       case "host": {
         if (!isAddress(p.addr)) return reply({ ok: false, error: "no address given" });
@@ -81,7 +84,22 @@ function doGet(e) {
         row.host = p.addr;
         row.host_local = clean(p.local);
         cache.put(key, JSON.stringify(row), ROOM_TTL);
+        // (its tag listed in its friend's sender room, for their Puppet to find)
+        const sender = roomKey(p.sender);
+        const tag = cleanTag(p.tag);
+        if (sender && tag) {
+          const list = listeners(cache, sender);
+          list[tag] = Date.now();
+          cache.put("sender:" + sender, JSON.stringify(list), ROOM_TTL);
+        }
         return reply({ ok: true, friend: row.friend || "", friend_local: row.friend_local || "", friend_nonce: row.friend_nonce || "" });
+      }
+
+      // The friend's side: the Characters waiting for them (their tags)
+      case "listeners": {
+        const sender = roomKey(p.sender);
+        if (!sender) return reply({ ok: false, error: "no room given" });
+        return reply({ ok: true, tags: Object.keys(listeners(cache, sender)) });
       }
 
       // The friend's side: the Character's address, theirs left for it
@@ -156,6 +174,22 @@ function clean(a) {
 function roomKey(room) {
   const r = String(room || "").toLowerCase();
   return /^[0-9a-f]{64}$/.test(r) ? "room:" + r : "";
+}
+
+// A Character's tag in a sender room: 32 hex digits
+function cleanTag(t) {
+  const c = String(t || "").toLowerCase();
+  return /^[0-9a-f]{32}$/.test(c) ? c : "";
+}
+
+// A sender room's Characters (tag -> when last seen), those gone quiet left out
+function listeners(cache, sender) {
+  const list = read(cache, "sender:" + sender) || {};
+  const now = Date.now();
+  for (const t of Object.keys(list)) {
+    if (now - list[t] > ROOM_TTL * 1000) delete list[t];
+  }
+  return list;
 }
 
 // A side's nonce: 16 hex digits

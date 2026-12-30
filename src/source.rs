@@ -42,16 +42,10 @@ const S_LINK_CONSENT_URL: &CStr = c"link_consent_url";
 const S_LINK_PORT: &CStr = c"link_port";
 const S_LINK_CODE: &CStr = c"link_code";
 /// 🌍 By Discord and a password, connecting by itself: a Character's friend
-/// (their Discord user id) and password; a Puppet's streamers
-/// ("link_to_<n>", "link_to_pass_<n>", from 1)
+/// (their Discord user id) and password; a Puppet's password (it sends to
+/// every Character naming this PC's Discord id with it)
 const S_LINK_FRIEND: &CStr = c"link_friend";
 const S_LINK_PASSWORD: &CStr = c"link_password";
-fn link_to_key(n: usize) -> CString {
-    cstring(&format!("link_to_{n}"))
-}
-fn link_pass_key(n: usize) -> CString {
-    cstring(&format!("link_to_pass_{n}"))
-}
 /// OBS's text property shown as dots
 const OBS_TEXT_PASSWORD: u32 = 1;
 
@@ -740,23 +734,6 @@ fn link_friend(settings: Ptr) -> Option<(String, String)> {
     (!id.is_empty() && crate::link::password_ok(&password)).then_some((id, password))
 }
 
-/// A Puppet's streamers by Discord and password, those with both (and how
-/// many boxes have an id: one more empty pair is shown)
-fn link_streamers(settings: Ptr) -> (Vec<(String, String)>, usize) {
-    let mut out = Vec::new();
-    let mut named = 0;
-    for n in 1..=crate::link::MAX_JOINS {
-        let id = discord_id(&get_string(settings, &link_to_key(n)));
-        let password = get_string(settings, &link_pass_key(n));
-        if !id.is_empty() {
-            named = n;
-            if crate::link::password_ok(&password) && !out.iter().any(|(i, _): &(String, String)| *i == id) {
-                out.push((id, password));
-            }
-        }
-    }
-    (out, named)
-}
 
 /// 🌍 Connecting by itself as the settings say: started, kept, or stopped
 /// (not while stopped by hand)
@@ -775,8 +752,9 @@ fn link_apply(puppet: &Puppet, data: Ptr, settings: Ptr) {
             }
         }
     } else {
-        let wanted = if allowed { link_streamers(settings).0 } else { Vec::new() };
-        crate::link::join_auto(key, &url, &wanted);
+        let password = get_string(settings, S_LINK_PASSWORD);
+        let password = if allowed && crate::link::password_ok(&password) { password } else { String::new() };
+        crate::link::send_auto(key, &url, &password);
     }
 }
 
@@ -794,14 +772,13 @@ unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
         let direct = if character { (api.obs_data_get_int)(settings, S_LINK_PORT.as_ptr()) != 0 } else { get_string(settings, S_LINK_CODE).trim().contains(char::is_whitespace) };
         let agreed = consented(settings);
         // (Connecting by itself set up: "▶ Connect by itself again" shown)
-        let by_itself = if character { !get_string(settings, S_LINK_FRIEND).trim().is_empty() } else { link_streamers(settings).1 > 0 };
-        let pairs = if character { 0 } else { (link_streamers(settings).1 + 1).clamp(2, crate::link::MAX_JOINS) };
+        let by_itself = if character { !get_string(settings, S_LINK_FRIEND).trim().is_empty() } else { !get_string(settings, S_LINK_PASSWORD).is_empty() };
         (api.obs_data_release)(settings);
         let group = (api.obs_properties_create)();
         let intro = if character {
             c"A friend's own Theater Puppet sends their tracking (face, head, hands, their microphone's mouth) over the internet to this character. Give their Discord user ID and a password you both use: it connects by itself while they're in your Discord call (💬 Discord voice on in Puppet Configuration). Or make a join code for once."
         } else {
-            c"Your tracking (face, head, hands, your microphone's mouth) sent over the internet to friends' Puppet Characters. Give each streamer's Discord user ID and the password you share: it connects by itself while they're in your Discord call (💬 Discord voice on in Puppet Configuration). Or type a join code they give you."
+            c"Your tracking (face, head, hands, your microphone's mouth) sent over the internet to friends' Puppet Characters. Give a password: every streamer whose Character names your Discord user ID with that password gets it, as many as want, while you're in their Discord call (💬 Discord voice on in Puppet Configuration). Or type a join code a streamer gives you."
         };
         (api.obs_properties_add_text)(group, c"link_intro".as_ptr(), intro.as_ptr(), obs::OBS_TEXT_INFO);
         (api.obs_properties_add_text)(group, S_LINK_URL.as_ptr(), c"Meeting point (empty: Theater Puppet's own)".as_ptr(), obs::OBS_TEXT_DEFAULT);
@@ -827,12 +804,7 @@ unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
             (api.obs_properties_add_button2)(group, c"link_host".as_ptr(), c"🌍 Make a join code (once)".as_ptr(), link_host_clicked, data);
             (api.obs_properties_add_button2)(group, c"link_host_stop".as_ptr(), c"⏹ Stop".as_ptr(), link_stop_clicked, data);
         } else {
-            for n in 1..=pairs {
-                let id = cstring(&format!("Streamer {n}: Discord user ID"));
-                let password = cstring(&format!("Streamer {n}: password"));
-                (api.obs_properties_add_text)(group, link_to_key(n).as_ptr(), id.as_ptr(), obs::OBS_TEXT_DEFAULT);
-                (api.obs_properties_add_text)(group, link_pass_key(n).as_ptr(), password.as_ptr(), OBS_TEXT_PASSWORD);
-            }
+            (api.obs_properties_add_text)(group, S_LINK_PASSWORD.as_ptr(), c"Password (streamers type it on your Character, with your Discord user ID; 8+ characters)".as_ptr(), OBS_TEXT_PASSWORD);
             (api.obs_properties_add_text)(group, S_LINK_CODE.as_ptr(), c"Or a join code (each one adds a streamer)".as_ptr(), obs::OBS_TEXT_DEFAULT);
             (api.obs_properties_add_button2)(group, c"link_join".as_ptr(), c"🌍 Connect with the code".as_ptr(), link_join_clicked, data);
             (api.obs_properties_add_button2)(group, c"link_join_stop".as_ptr(), c"⏹ Stop sending (to all)".as_ptr(), link_stop_clicked, data);
@@ -840,14 +812,14 @@ unsafe fn add_link_box(props: Ptr, data: Ptr, character: bool) {
         if by_itself {
             (api.obs_properties_add_button2)(group, c"link_resume".as_ptr(), c"▶ Connect by itself again".as_ptr(), link_resume_clicked, data);
         }
-        let status = if character { crate::link::host_status(data as usize) } else { crate::link::join_status() };
+        let status = if character { crate::link::host_status(data as usize) } else { crate::link::send_status(data as usize) };
         let note = puppet.link_note.lock().unwrap().clone();
         let line = match (status.is_empty(), note.is_empty()) {
             (true, true) if !agreed && !direct => "Now: tick the box above to connect".to_string(),
             (true, true) => "Now: not connected".to_string(),
             (true, false) => format!("Now: {note}"),
             // (Sending to several streamers: a line each)
-            _ if status.contains('\n') => format!("Now, connected to {}:\n{status}", crate::link::join_connected()),
+            _ if status.contains('\n') => format!("Now, sending to {}:\n{status}", crate::link::join_connected()),
             _ => format!("Now: {status}"),
         };
         let line = cstring(&line);
@@ -932,6 +904,7 @@ unsafe extern "C" fn link_stop_clicked(_props: Ptr, _button: Ptr, data: Ptr) -> 
     if puppet.character {
         crate::link::host_stop(data as usize);
     } else {
+        crate::link::send_auto(data as usize, "", "");
         crate::link::join_stop();
     }
     *puppet.link_note.lock().unwrap() = "stopped".into();
@@ -1813,7 +1786,7 @@ unsafe extern "C" fn destroy(data: Ptr) {
     if puppet.character {
         crate::link::host_stop(data as usize);
     } else {
-        crate::link::join_auto(data as usize, "", &[]);
+        crate::link::send_auto(data as usize, "", "");
     }
     crate::tracking::config::set_own(puppet.source as usize, None);
     crate::parts::remove_source(puppet.source);
@@ -2504,7 +2477,7 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
             // 🌍 Its open properties shown again when the link's status (or
             // who runs its meeting point) changed
             let url = puppet.link_url.lock().unwrap().clone();
-            let status = if puppet.character { crate::link::host_status(data as usize) } else { crate::link::join_status() };
+            let status = if puppet.character { crate::link::host_status(data as usize) } else { crate::link::send_status(data as usize) };
             let owner = if url.is_empty() { None } else { crate::link::owner(&url) };
             let now = format!("{status}|{owner:?}");
             let mut seen = puppet.link_seen.lock().unwrap();

@@ -569,7 +569,11 @@ mod tests {
                 }
             }
             println!("{}: {} primitives, {shared} on a shared palette", path.display(), model.primitives.len());
-            assert!(shared > 0);
+            // (The built-in GLBs share theirs; an avatar with more bones than
+            // a palette holds keeps one per primitive, as before)
+            if path.starts_with(root) {
+                assert!(shared > 0, "{}", path.display());
+            }
         }
     }
 }
