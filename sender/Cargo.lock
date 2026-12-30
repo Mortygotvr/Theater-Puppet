@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "theater-puppet-sender"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "theater_puppet"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "glam",
  "gltf",
