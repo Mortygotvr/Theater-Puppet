@@ -962,11 +962,13 @@ fn characters_of(host: &Puppet) -> Vec<CharacterDraw> {
             continue;
         }
         // Only while its person is online (when set): in the Discord call
-        // (its voice a Discord person), connected (a 🌍 code made)
+        // (its voice a Discord person) or connected by 🌍; either is enough
+        // (a link still waiting doesn't hide one whose person is in the call)
         if c.only_online.load(Ordering::Relaxed) {
-            let offline_discord = c.voice.lock().unwrap().0.strip_prefix(crate::lipsync::VOICE_DISCORD).is_some_and(|id| !crate::discord::online(id));
-            let offline_link = !crate::link::host_status(p).is_empty() && !crate::link::host_connected(p);
-            if offline_discord || offline_link {
+            let discord = c.voice.lock().unwrap().0.strip_prefix(crate::lipsync::VOICE_DISCORD).map(|id| crate::discord::online(id));
+            let link = (!crate::link::host_status(p).is_empty()).then(|| crate::link::host_connected(p));
+            let watched = discord.is_some() || link.is_some();
+            if watched && discord != Some(true) && link != Some(true) {
                 continue;
             }
         }

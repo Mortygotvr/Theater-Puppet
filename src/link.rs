@@ -1450,6 +1450,53 @@ mod tests {
         println!("seen as {} address(es); same port each: {}", found.len(), found.windows(2).all(|w| w[0].port() == w[1].port()));
     }
 
+    /// The meeting point's sender rooms, live (needs the internet and the
+    /// meeting point deployed: run by hand): a Character lists its tag and
+    /// waits in its room, the sender finds the tag, meets it, both reach each other
+    #[test]
+    #[ignore]
+    fn a_sender_finds_a_character_at_the_meeting_point() {
+        let url = DEFAULT_MEETING_POINT.to_string();
+        let (sender, receiver, password) = (format!("9{}", random_u64()), format!("1{}", random_u64()), "test-password".to_string());
+        let (sender_room, tags) = sender_keys(&sender, &password);
+        let tag = receiver_tag(&tags, &receiver);
+        let (room, secret) = room_keys(&tag, &sender, &password);
+        let character = {
+            let (url, room, sender_room, tag) = (url.clone(), room.clone(), sender_room.clone(), tag.clone());
+            thread::spawn(move || -> Result<SocketAddr, String> {
+                let (stop, status) = (AtomicBool::new(false), Mutex::new(String::new()));
+                let socket = bind(0).map_err(|e| e.to_string())?;
+                let (public, local) = where_we_are(&socket)?;
+                let mine = nonce();
+                let found = room_wait(&url, "room_host", &[("room", &room), ("addr", &public), ("local", &local), ("nonce", &mine), ("sender", &sender_room), ("tag", &tag)], &|| true, &stop, &status, "waiting")?;
+                let (f, f_local, f_nonce) = found.ok_or("no friend")?;
+                let reached = punch(&socket, room_token(&secret, &mine, &f_nonce), &addresses(&[&f, &f_local]), &stop, &status, Duration::from_secs(30));
+                let _ = ask(&url, "room_done", &[("room", &room), ("nonce", &mine)]);
+                reached
+            })
+        };
+        // The sender: the tag listed, then its room
+        let mut listed = false;
+        for _ in 0..6 {
+            let v = ask(&url, "listeners", &[("sender", &sender_room)]).expect("listeners (meeting point redeployed?)");
+            if v["tags"].as_array().is_some_and(|t| t.iter().any(|x| x.as_str() == Some(tag.as_str()))) {
+                listed = true;
+                break;
+            }
+            thread::sleep(Duration::from_secs(3));
+        }
+        assert!(listed, "the Character's tag never listed");
+        let (stop, status) = (AtomicBool::new(false), Mutex::new(String::new()));
+        let socket = bind(0).unwrap();
+        let (public, local) = where_we_are(&socket).unwrap();
+        let mine = nonce();
+        let found = room_wait(&url, "room_join", &[("room", &room), ("addr", &public), ("local", &local), ("nonce", &mine)], &|| true, &stop, &status, "waiting").unwrap();
+        let (h, h_local, h_nonce) = found.expect("the Character's room");
+        let sent = punch(&socket, room_token(&secret, &h_nonce, &mine), &addresses(&[&h, &h_local]), &stop, &status, Duration::from_secs(30));
+        let got = character.join().unwrap();
+        assert!(sent.is_ok() && got.is_ok(), "sender {sent:?}, character {got:?}");
+    }
+
     /// Join codes: four letters, four digits; a direct code's token ignores case and dashes
     #[test]
     fn codes_and_tokens() {
