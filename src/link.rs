@@ -64,11 +64,116 @@ pub struct Frame {
     pub mouth: Option<(f32, [f32; 5])>,
     pub user_height: f32,
     pub mirror: bool,
+    /// How their avatar holds the controller and sits at the desk (their
+    /// source's Motion settings), for a Character to hold it the same
+    pub hold: Option<Hold>,
+    /// Their avatar's pose as it ends up (tracking, animations, redeems):
+    /// a Character copies it bone by bone (None: an older Puppet, tracking only)
+    pub pose: Option<LinkPose>,
+}
+
+/// The humanoid bones a pose carries (Theater Rig's Mixamo names), in order
+pub const POSE_BONES: [&str; 54] = [
+    "Hips", "Spine", "Spine1", "Spine2", "Neck", "Head", "LeftEye", "RightEye",
+    "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand", "RightShoulder", "RightArm", "RightForeArm", "RightHand",
+    "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase", "RightUpLeg", "RightLeg", "RightFoot", "RightToeBase",
+    "LeftHandThumb1", "LeftHandThumb2", "LeftHandThumb3", "LeftHandIndex1", "LeftHandIndex2", "LeftHandIndex3",
+    "LeftHandMiddle1", "LeftHandMiddle2", "LeftHandMiddle3", "LeftHandRing1", "LeftHandRing2", "LeftHandRing3",
+    "LeftHandPinky1", "LeftHandPinky2", "LeftHandPinky3",
+    "RightHandThumb1", "RightHandThumb2", "RightHandThumb3", "RightHandIndex1", "RightHandIndex2", "RightHandIndex3",
+    "RightHandMiddle1", "RightHandMiddle2", "RightHandMiddle3", "RightHandRing1", "RightHandRing2", "RightHandRing3",
+    "RightHandPinky1", "RightHandPinky2", "RightHandPinky3",
+];
+/// The most shape keys a pose carries (the strongest), and the longest name
+pub const POSE_SHAPES: usize = 24;
+const POSE_NAME: usize = 40;
+/// The most a frame's body may take (one packet over the internet, with the
+/// header and the controller settings after the pose): shape keys stop there
+const FRAME_BUDGET: usize = 1400;
+
+/// An avatar's pose as sent: each bone's turn from its rest (POSE_BONES'
+/// index; local, as an Also-draw GLB copies it), the hips moved from rest
+/// and their height at rest (for an avatar of another size), its shape keys
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkPose {
+    pub bones: Vec<(usize, Quat)>,
+    pub hips_move: Vec3,
+    pub hips_height: f32,
+    pub shapes: Vec<(String, f32)>,
+}
+
+/// The sending Puppet's pose now, and when (its video tick keeps it)
+static POSE: Mutex<Option<(LinkPose, Instant)>> = Mutex::new(None);
+
+/// The sending Theater Puppet's pose, sent with its tracking
+pub fn set_pose(pose: LinkPose) {
+    *POSE.lock().unwrap() = Some((pose, Instant::now()));
+}
+
+/// A Puppet's controller and desk settings, as its friend's Characters use them
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hold {
+    pub controller_offset: [f32; 2],
+    pub hand_offset: [f32; 2],
+    pub hand_roll: f32,
+    pub hand_forward: f32,
+    pub thumb_lift: f32,
+    pub desk_offset: [f32; 2],
+}
+
+/// The sending Puppet's Hold now (its video tick keeps it)
+static HOLD: Mutex<Option<Hold>> = Mutex::new(None);
+
+/// The sending Theater Puppet's controller and desk settings, sent with its tracking
+pub fn set_hold(hold: Hold) {
+    *HOLD.lock().unwrap() = Some(hold);
+}
+
+/// Whether `source` is the Theater Puppet whose tracking is sent
+pub fn is_sending(source: usize) -> bool {
+    SENDING_AS.load(Ordering::SeqCst) == source
 }
 
 struct Writer(Vec<u8>);
 
 impl Writer {
+    /// A turn in 6 bytes: x, y, z of the one with w ≥ 0 (w made again from them)
+    fn small_quat(&mut self, q: Quat) {
+        let q = q.normalize();
+        let q = if q.w < 0.0 { -q } else { q };
+        for v in [q.x, q.y, q.z] {
+            self.0.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+        }
+    }
+    fn link_pose(&mut self, p: &LinkPose) {
+        let mut mask = 0u64;
+        for (i, _) in &p.bones {
+            mask |= 1 << i;
+        }
+        self.0.extend_from_slice(&mask.to_le_bytes());
+        // (in POSE_BONES' order, each once)
+        for i in 0..POSE_BONES.len() {
+            if let Some((_, q)) = p.bones.iter().find(|(b, _)| *b == i) {
+                self.small_quat(*q);
+            }
+        }
+        self.vec(p.hips_move);
+        self.f(p.hips_height);
+        // (the strongest first, as many as the frame has room for)
+        let count_at = self.0.len();
+        self.0.push(0);
+        let mut count = 0u8;
+        for (name, w) in p.shapes.iter().filter(|(n, _)| !n.is_empty() && n.len() <= POSE_NAME).take(POSE_SHAPES) {
+            if self.0.len() + 3 + name.len() + 40 > FRAME_BUDGET {
+                break;
+            }
+            self.0.push(name.len() as u8);
+            self.0.extend_from_slice(name.as_bytes());
+            self.0.extend_from_slice(&((w.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes());
+            count += 1;
+        }
+        self.0[count_at] = count;
+    }
     fn f(&mut self, v: f32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
@@ -115,6 +220,40 @@ impl Writer {
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
+    fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*head)
+    }
+    fn small_quat(&mut self) -> Option<Quat> {
+        let mut v = [0.0f32; 3];
+        for x in &mut v {
+            *x = i16::from_le_bytes(self.bytes::<2>()?) as f32 / 32767.0;
+        }
+        let w = (1.0 - v[0] * v[0] - v[1] * v[1] - v[2] * v[2]).max(0.0).sqrt();
+        Some(Quat::from_xyzw(v[0], v[1], v[2], w).normalize())
+    }
+    fn link_pose(&mut self) -> Option<LinkPose> {
+        let mask = u64::from_le_bytes(self.bytes::<8>()?);
+        let mut bones = Vec::new();
+        for i in 0..POSE_BONES.len() {
+            if mask & (1 << i) != 0 {
+                bones.push((i, self.small_quat()?));
+            }
+        }
+        let hips_move = self.vec()?;
+        let hips_height = self.f()?;
+        let count = self.bytes::<1>()?[0] as usize;
+        let mut shapes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = self.bytes::<1>()?[0] as usize;
+            let (name, rest) = (self.0.get(..len)?, self.0.get(len..)?);
+            let name = std::str::from_utf8(name).ok()?.to_string();
+            self.0 = rest;
+            shapes.push((name, u16::from_le_bytes(self.bytes::<2>()?) as f32 / 65535.0));
+        }
+        Some(LinkPose { bones, hips_move, hips_height, shapes })
+    }
     fn f(&mut self) -> Option<f32> {
         let (head, rest) = self.0.split_first_chunk::<4>()?;
         self.0 = rest;
@@ -170,10 +309,14 @@ impl Reader<'_> {
 /// Which parts a frame has (its first word's bits). New parts go at the end,
 /// their values after all the others': an older Puppet reads what it knows
 /// and leaves the rest
-const HAS: [&str; 18] = [
+const HAS: [&str; 20] = [
     "shapes", "eyes", "eye_shapes", "head_turn", "head_position", "left_hand", "right_hand", "left_elbow", "right_elbow", "left_fingers", "right_fingers", "hips", "left_foot", "right_foot", "mouth", "mirror",
     // The controller held, the keyboard and mouse (Arms on them)
     "controller", "desk",
+    // How it holds them (its Motion settings)
+    "hold",
+    // Its pose as it ends up
+    "pose",
 ];
 
 fn bit(name: &str) -> u32 {
@@ -248,6 +391,14 @@ pub fn pack(frame: &Frame) -> Vec<u8> {
         has |= bit("desk");
         w.desk(d);
     }
+    if let Some(p) = &frame.pose {
+        has |= bit("pose");
+        w.link_pose(p);
+    }
+    if let Some(h) = frame.hold {
+        has |= bit("hold");
+        w.fs(&[h.controller_offset[0], h.controller_offset[1], h.hand_offset[0], h.hand_offset[1], h.hand_roll, h.hand_forward, h.thumb_lift, h.desk_offset[0], h.desk_offset[1]]);
+    }
     w.0[..4].copy_from_slice(&has.to_le_bytes());
     w.0
 }
@@ -309,7 +460,14 @@ pub fn unpack(bytes: &[u8]) -> Option<Frame> {
     if on("desk") {
         s.desk = Some(r.desk()?);
     }
-    Some(Frame { snapshot: s, mouth, user_height, mirror: on("mirror") })
+    let pose = if on("pose") { Some(r.link_pose()?) } else { None };
+    let hold = if on("hold") {
+        let v = r.fs::<9>()?;
+        Some(Hold { controller_offset: [v[0], v[1]], hand_offset: [v[2], v[3]], hand_roll: v[4], hand_forward: v[5], thumb_lift: v[6], desk_offset: [v[7], v[8]] })
+    } else {
+        None
+    };
+    Some(Frame { snapshot: s, mouth, user_height, mirror: on("mirror"), hold, pose })
 }
 
 fn packet(token: u64, kind: u8, seq: u32, body: &[u8]) -> Vec<u8> {
@@ -1330,6 +1488,9 @@ pub fn send_as(source: usize) {
 fn holds(f: &Frame) -> String {
     let s = &f.snapshot;
     let mut parts = Vec::new();
+    if f.pose.is_some() {
+        parts.push("pose (their animations too)");
+    }
     if s.shapes.is_some() || s.eye_shapes.is_some() {
         parts.push("face");
     }
@@ -1369,6 +1530,9 @@ fn send(socket: &UdpSocket, token: u64, to: SocketAddr, stop: &AtomicBool, statu
                 mouth: crate::lipsync::mouth().map(|m| (m.open, m.vowels)),
                 user_height: config.user_height,
                 mirror: config.mirror,
+                hold: *HOLD.lock().unwrap(),
+                // (while the sending Puppet keeps it: its source shown)
+                pose: POSE.lock().unwrap().as_ref().filter(|(_, at)| at.elapsed() < Duration::from_millis(500)).map(|(p, _)| p.clone()),
             };
             let _ = socket.send_to(&packet(token, KIND_FRAME, seq, &pack(&frame)), to);
             seq = seq.wrapping_add(1).max(1);
@@ -1408,11 +1572,12 @@ mod tests {
         s.right_hand = Some(Target { position: Vec3::new(0.3, 1.2, 0.2), rotation: Quat::from_rotation_x(0.2) });
         s.left_fingers = Some(Hand { bend: [[0.1, 0.2, 0.3]; 5], spread: [0.05; 5] });
         s.eye_shapes = Some([0.5; EYE_SHAPES]);
-        let frame = Frame { snapshot: s, mouth: Some((0.6, [0.0, 1.0, 0.0, 0.0, 0.0])), user_height: 1.72, mirror: true };
+        let frame = Frame { snapshot: s, mouth: Some((0.6, [0.0, 1.0, 0.0, 0.0, 0.0])), user_height: 1.72, mirror: true, hold: Some(Hold { hand_roll: 12.0, desk_offset: [0.1, -0.2], ..Default::default() }), pose: None };
         let bytes = pack(&frame);
         assert!(bytes.len() + HEADER < 1200, "{} bytes", bytes.len());
         let back = unpack(&bytes).unwrap();
         assert_eq!(back.snapshot.shapes.unwrap()[17], 0.75);
+        assert_eq!(back.hold, frame.hold, "how it holds the controller");
         assert!(back.snapshot.head_turn.unwrap().abs_diff_eq(Quat::from_rotation_y(0.4), 1e-6));
         assert_eq!(back.snapshot.head_position, Some(Vec3::new(0.0, 1.6, 0.1)));
         assert_eq!(back.snapshot.right_hand.unwrap().position, Vec3::new(0.3, 1.2, 0.2));
@@ -1440,9 +1605,61 @@ mod tests {
             right_foot: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
             ..Default::default()
         };
-        let bytes = pack(&Frame { snapshot: full, mouth: Some((1.0, [0.2; 5])), user_height: 1.7, mirror: false });
+        let bytes = pack(&Frame { snapshot: full, mouth: Some((1.0, [0.2; 5])), user_height: 1.7, mirror: false, hold: None, pose: None });
         assert!(bytes.len() + HEADER < 1200, "{} bytes", bytes.len());
         assert!(unpack(&bytes).unwrap().snapshot.right_foot.is_some());
+    }
+
+    /// A pose goes and comes back (each turn within the 6-byte form's
+    /// precision), and the fullest frame with the fullest pose still fits
+    #[test]
+    fn a_pose_goes_and_comes_back() {
+        let turn = |i: usize| Quat::from_euler(glam::EulerRot::YXZ, i as f32 * 0.05 - 1.3, 0.4 - i as f32 * 0.02, 0.1);
+        let pose = LinkPose {
+            bones: (0..POSE_BONES.len()).filter(|i| i % 7 != 3).map(|i| (i, turn(i))).collect(),
+            hips_move: Vec3::new(0.01, -0.05, 0.2),
+            hips_height: 0.98,
+            shapes: vec![("Fcl_MTH_A".into(), 0.8), ("jawOpen".into(), 0.25)],
+        };
+        let frame = Frame { pose: Some(pose.clone()), user_height: 1.6, ..Default::default() };
+        let back = unpack(&pack(&frame)).unwrap().pose.unwrap();
+        assert_eq!(back.bones.len(), pose.bones.len());
+        for ((i, a), (j, b)) in pose.bones.iter().zip(&back.bones) {
+            assert_eq!(i, j);
+            assert!(a.dot(*b).abs() > 0.99999, "bone {i}: {a} {b}");
+        }
+        assert_eq!((back.hips_move, back.hips_height), (pose.hips_move, pose.hips_height));
+        assert_eq!(back.shapes.len(), 2);
+        assert_eq!(back.shapes[0].0, "Fcl_MTH_A");
+        assert!((back.shapes[0].1 - 0.8).abs() < 1e-4);
+        // The fullest: every part tracked, every bone, many long shape keys
+        let full = Snapshot {
+            shapes: Some([1.0; 52]),
+            eyes: Some([Quat::IDENTITY; 2]),
+            eye_shapes: Some([1.0; EYE_SHAPES]),
+            head_turn: Some(Quat::IDENTITY),
+            head_position: Some(Vec3::ONE),
+            left_hand: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            right_hand: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            left_elbow: Some(Vec3::ONE),
+            right_elbow: Some(Vec3::ONE),
+            left_fingers: Some(Hand::default()),
+            right_fingers: Some(Hand::default()),
+            hips: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            left_foot: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            right_foot: Some(Target { position: Vec3::ONE, rotation: Quat::IDENTITY }),
+            controller: Some(Pad::default()),
+            ..Default::default()
+        };
+        let all = LinkPose {
+            bones: (0..POSE_BONES.len()).map(|i| (i, turn(i))).collect(),
+            shapes: (0..POSE_SHAPES).map(|i| (format!("a_rather_long_shape_key_name_number_{i:02}"), 0.5)).collect(),
+            ..pose
+        };
+        let bytes = pack(&Frame { snapshot: full, mouth: Some((1.0, [0.2; 5])), user_height: 1.7, mirror: false, hold: Some(Hold::default()), pose: Some(all) });
+        assert!(bytes.len() + HEADER <= 1472, "{} bytes", bytes.len());
+        let back = unpack(&bytes).unwrap();
+        assert!(back.hold.is_some() && back.pose.as_ref().is_some_and(|p| p.bones.len() == POSE_BONES.len() && !p.shapes.is_empty()));
     }
 
     /// The controller held and the keyboard and mouse go too
@@ -1452,7 +1669,7 @@ mod tests {
         let mut desk = Desk { presses: 42, mouse: [0.03, -0.01], buttons: 5, mouse_idle: 0.2, keys_idle: 1.5, ..Default::default() };
         desk.press(b'W');
         desk.press(0xA0);
-        let frame = Frame { snapshot: Snapshot { controller: Some(pad), desk: Some(desk), ..Default::default() }, mouth: Some((0.3, [0.2; 5])), user_height: 1.6, mirror: false };
+        let frame = Frame { snapshot: Snapshot { controller: Some(pad), desk: Some(desk), ..Default::default() }, mouth: Some((0.3, [0.2; 5])), user_height: 1.6, mirror: false, hold: None, pose: None };
         let bytes = pack(&frame);
         let back = unpack(&bytes).unwrap();
         assert_eq!(back.snapshot.controller, Some(pad));

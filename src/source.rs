@@ -58,6 +58,11 @@ fn character_id(data: usize) -> u64 {
     (1u64 << 63) | data as u64
 }
 
+/// The prefab id of the controller (or desk) a Character holds
+fn character_prop_id(data: usize) -> u64 {
+    (1u64 << 63) | (1u64 << 62) | data as u64
+}
+
 const S_FILE: &CStr = c"file";
 /// The avatar's script (avatar_script.rs), a .rhai file
 const S_SCRIPT: &CStr = c"avatar_script";
@@ -995,6 +1000,19 @@ fn characters_of(host: &Puppet) -> Vec<CharacterDraw> {
             frame,
             puppet: p,
         });
+        // The controller (or desk) it holds, as its friend's Arms are on it
+        if let Some(prop) = rig.prop.as_ref().filter(|p| p.weight > 0.0) {
+            let n = prop.model.primitives.len();
+            out.push(CharacterDraw {
+                id: character_prop_id(p),
+                key: format!("character prop:{:x}", Arc::as_ptr(&prop.model) as usize),
+                model: prop.model.clone(),
+                shows: shows * prop.weight,
+                colors: HashMap::new(),
+                frame: crate::pose::PoseFrame { world: prop.world().to_vec(), root, vertices: vec![None; n] },
+                puppet: p,
+            });
+        }
     }
     out
 }
@@ -2526,11 +2544,29 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
     }
     // 🌍 A Character moved by a friend: their tracking while it comes
     let friend = if puppet.character { crate::link::host_frame(data as usize) } else { None };
+    // 🌍 The Theater Puppet sending: how it holds the controller goes with its tracking
+    if !puppet.character && crate::link::is_sending(puppet.source as usize) {
+        let m = *puppet.motion.lock().unwrap();
+        crate::link::set_hold(crate::link::Hold { controller_offset: m.controller_offset, hand_offset: m.hand_offset, hand_roll: m.hand_roll, hand_forward: m.hand_forward, thumb_lift: m.thumb_lift, desk_offset: m.desk_offset });
+    }
     // Arms moved between the controller and the desk: the other GLB
     load_prop(puppet, friend.as_ref());
     // The avatar's pose and springs, skinned (the render uploads them)
     let mut shown = None;
     if let Some(rig) = puppet.rig.lock().unwrap().as_mut() {
+        // A Character's controller (or desk), loaded: its rig holds it (a
+        // Puppet's own takes it in its render, which a Character hasn't)
+        if puppet.character {
+            if let Some((generation, model)) = puppet.prop_loaded.lock().unwrap().take() {
+                if generation == puppet.prop_generation.load(Ordering::SeqCst) {
+                    *puppet.prop_model.lock().unwrap() = model;
+                }
+            }
+            let wanted = puppet.prop_model.lock().unwrap().clone();
+            if rig.prop.as_ref().map(|p| Arc::as_ptr(&p.model)) != wanted.as_ref().map(Arc::as_ptr) {
+                rig.set_prop(wanted);
+            }
+        }
         let started = std::time::Instant::now();
         let mut motion = *puppet.motion.lock().unwrap();
         // (A Character: its own Turn, and Puppet Place's on it; no camera)
@@ -2552,15 +2588,29 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
         // 🌍 A Character moved by a friend: their tracking (their height,
         // their mirror, the controller or desk their Arms are on); else its animation
         rig.link_mouth = friend.as_ref().and_then(|f| f.mouth);
+        rig.link_pose = friend.as_ref().and_then(|f| f.pose.clone());
         match friend {
             Some(f) => {
                 let mut config = crate::tracking::config::get();
                 config.user_height = f.user_height.clamp(0.5, 2.5);
                 config.mirror = f.mirror;
+                // (held as their own avatar holds the controller, sits at the desk)
+                if let Some(h) = f.hold {
+                    motion.controller_offset = h.controller_offset;
+                    motion.hand_offset = h.hand_offset;
+                    motion.hand_roll = h.hand_roll;
+                    motion.hand_forward = h.hand_forward;
+                    motion.thumb_lift = h.thumb_lift;
+                    motion.desk_offset = h.desk_offset;
+                }
                 motion.tracked = true;
                 rig.step_with(dt, motion, &f.snapshot, &config);
             }
             None => rig.step(dt, motion),
+        }
+        // 🌍 The Theater Puppet sending: its pose as it ends up goes with its tracking
+        if !puppet.character && crate::link::is_sending(puppet.source as usize) {
+            crate::link::set_pose(rig.link_pose_now());
         }
         // Its bones where they are now (projected where it's drawn: points.rs)
         *puppet.bones.lock().unwrap() = rig.points();

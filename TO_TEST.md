@@ -71,6 +71,14 @@ Set up once: put `meeting-point/Code.gs` on Google Drive as described in
       again, no code. The friend's OBS restarts: it connects again.
 - [ ] A wrong password on one side: it never connects, and says "the same
       password on both sides?". ⏹ Stop, then "▶ Connect by itself again".
+- [ ] The friend's pose (both sides on the new build): the Character's "Now"
+      says "receiving: pose (their animations too), …". A redeem animation
+      or emote played on the friend's avatar plays on the Character too, and
+      it stands, leans and holds its hands as theirs does. Its hair and
+      clothes still swing.
+- [ ] The friend's Arms on the controller: the Character holds a controller,
+      with the friend's own hand and controller settings (not the
+      Character's), fingers on its buttons.
 
 ## 📏 Size
 - [ ] Theater Puppet → 📏 Size at 50% and 200%: the avatar shrinks and grows

@@ -183,6 +183,12 @@ impl Prop {
     }
 
     /// Its parts as the controller is now, posed in the avatar's space, skinned
+    /// Its nodes' world matrices as last posed, where it's held (a
+    /// Character's controller drawn by its Puppet: on the GPU)
+    pub fn world(&self) -> &[Mat4] {
+        &self.pose.world
+    }
+
     pub fn pose_parts(&mut self, pad: &Pad) {
         let model = self.model.clone();
         let pose = &mut self.pose;

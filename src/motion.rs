@@ -256,6 +256,9 @@ pub struct Rig {
     /// Its voice (the source's 🎤 Voice: "" the microphone, "none",
     /// "discord:<user id>") and how wide that opens its mouth
     pub voice: (String, f32),
+    /// A friend's avatar's pose (🌍 link.rs): copied over its own, bone by
+    /// bone, its springs still its own
+    pub link_pose: Option<crate::link::LinkPose>,
     /// Its lip sync type (the source's 🎤 Voice: lipsync.rs's LIPS_*; "" as
     /// the 🎤 Microphone tab)
     pub lips: String,
@@ -382,6 +385,7 @@ impl Rig {
             thumb_lift: 0.0,
             voice: (String::new(), 1.0),
             lips: String::new(),
+            link_pose: None,
             link_mouth: None,
             held: Vec::new(),
             next_blink: 2.0,
@@ -618,6 +622,11 @@ impl Rig {
         }
         self.shapes(&targets, idle);
         self.run_script(dt, turn, bones.head);
+        // 🌍 A friend's avatar's pose, as it ends up on their side: over what
+        // was worked out here (their animations, redeems, how they hold things)
+        if let Some(lp) = self.link_pose.clone() {
+            self.copy_link_pose(&lp);
+        }
 
         let pose = &mut self.pose;
         if motion.springs {
@@ -1000,6 +1009,63 @@ impl Rig {
 }
 
 impl Rig {
+    /// Its pose to send (🌍): each humanoid bone's turn from rest, the hips
+    /// moved, its strongest shape keys
+    pub fn link_pose_now(&self) -> crate::link::LinkPose {
+        let model = &self.model;
+        let bones = crate::link::POSE_BONES
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| model.node(name).map(|n| (i, (self.pose.rotation[n] * self.rest.rotation[n].inverse()).normalize())))
+            .collect();
+        let (hips_move, hips_height) = model.node("Hips").map_or((Vec3::ZERO, 0.0), |n| (self.pose.translation[n] - self.rest.translation[n], self.rest.position(n).y));
+        let empty = model.morph(crate::water::EMPTY_KEY);
+        let mut shapes: Vec<(String, f32)> = model
+            .morph_names
+            .iter()
+            .enumerate()
+            .filter(|(m, _)| Some(*m) != empty)
+            .filter_map(|(m, name)| self.morph.get(m).filter(|w| **w > 0.01).map(|w| (name.clone(), w.min(1.0))))
+            .collect();
+        shapes.sort_by(|a, b| b.1.total_cmp(&a.1));
+        shapes.truncate(crate::link::POSE_SHAPES);
+        crate::link::LinkPose { bones, hips_move, hips_height, shapes }
+    }
+
+    /// A friend's pose over its own: each bone they sent turned so from its
+    /// own rest, the hips moved as theirs (scaled to its height), their shape
+    /// keys (its 🙂 held ones still held)
+    fn copy_link_pose(&mut self, lp: &crate::link::LinkPose) {
+        let model = self.model.clone();
+        for (i, turn) in &lp.bones {
+            if let Some(n) = crate::link::POSE_BONES.get(*i).and_then(|name| model.node(name)) {
+                self.pose.rotation[n] = (*turn * self.rest.rotation[n]).normalize();
+            }
+        }
+        if let Some(n) = model.node("Hips") {
+            let own = self.rest.position(n).y;
+            let scale = if lp.hips_height > 0.01 && own > 0.01 { own / lp.hips_height } else { 1.0 };
+            self.pose.translation[n] = self.rest.translation[n] + lp.hips_move * scale;
+        }
+        self.pose.update_world(&model);
+        let empty = model.morph(crate::water::EMPTY_KEY);
+        for (m, w) in self.morph.iter_mut().enumerate() {
+            if Some(m) != empty {
+                *w = 0.0;
+            }
+        }
+        for (name, w) in &lp.shapes {
+            if let Some(m) = model.morph(name) {
+                self.morph[m] = *w;
+            }
+        }
+        for (m, w) in &self.held {
+            if let Some(k) = self.morph.get_mut(*m) {
+                *k = k.max(*w);
+            }
+        }
+    }
+
     /// The mouth its voice makes now (lipsync.rs), None when shut
     fn heard(&self) -> Option<crate::lipsync::Mouth> {
         let mouth = if self.voice.0 == crate::lipsync::VOICE_LINK {
@@ -1914,6 +1980,27 @@ mod tests {
         rig.lips = LIPS_JAW.into();
         rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
         assert!(rig.morph[a] > 0.7 && rig.morph[o] == 0.0, "open jaw only: its A");
+    }
+
+    /// A friend's pose: one avatar's, sent, put on another of the same GLB
+    /// leaves its humanoid bones where the first one's are
+    #[test]
+    fn a_friends_pose_is_copied_bone_by_bone() {
+        let (Some(mut theirs), Some(mut mine)) = (rig(), rig()) else { return };
+        let config = tracking::config::Config::default();
+        let arm = theirs.model.node("LeftArm").expect("the test avatar has Mixamo bones");
+        let tracked = Snapshot { head_turn: Some(Quat::from_rotation_y(0.5)), ..Default::default() };
+        for _ in 0..20 {
+            theirs.step_with(1.0 / 60.0, Motion { arms_down: 30.0, ..still() }, &tracked, &config);
+        }
+        let sent = crate::link::unpack(&crate::link::pack(&crate::link::Frame { pose: Some(theirs.link_pose_now()), ..Default::default() })).unwrap().pose;
+        mine.link_pose = sent;
+        mine.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
+        for name in ["LeftArm", "Head", "Spine1"] {
+            let n = theirs.model.node(name).unwrap();
+            assert!(theirs.pose.world_rotation(n).dot(mine.pose.world_rotation(n)).abs() > 0.9999, "{name}");
+        }
+        let _ = arm;
     }
 
     #[test]
