@@ -178,6 +178,8 @@ const S_SHOW_COLLIDERS: &CStr = c"show_colliders";
 /// Its voice: "" the microphone, "none", "discord:<user id>" (lipsync.rs)
 const S_VOICE: &CStr = c"voice";
 const S_VOICE_INTENSITY: &CStr = c"voice_intensity";
+/// Its lip sync type: "" as the 🎤 Microphone tab, "vrm", "arkit", "jaw" (lipsync.rs)
+const S_LIPS: &CStr = c"lip_sync";
 /// The Voice list's "Discord: the user number below", and that number
 const VOICE_DISCORD_USER: &str = "discord_user";
 const S_DISCORD_USER: &CStr = c"discord_user";
@@ -454,6 +456,8 @@ struct Puppet {
     /// Its voice (🎤 Voice: "" the microphone, "none", "discord:<id>") and
     /// how wide it opens the mouth
     voice: Mutex<(String, f32)>,
+    /// Its lip sync type (🎤 Voice: lipsync.rs's LIPS_*; "" as the 🎤 Microphone tab)
+    lips: Mutex<String>,
     /// Its avatar's size (1 as exported: the 📏 Size %)
     size: Mutex<f32>,
     capsules: Mutex<Vec<(glam::Vec3, glam::Vec3, f32, f32)>>,
@@ -624,9 +628,9 @@ unsafe extern "C" fn get_character_properties(data: Ptr) -> Ptr {
         (api.obs_properties_add_group)(props, c"pose_box".as_ptr(), c"🎬 Animation".as_ptr(), obs::OBS_GROUP_NORMAL, pose);
         // 🙂 Its shape keys, held at a weight (adjustments the model wants)
         let shapes = (api.obs_properties_create)();
-        let names: Vec<String> = if data.is_null() { Vec::new() } else { (&*(data as *const Puppet)).rig.lock().unwrap().as_ref().map(|r| r.model.morph_names.clone()).unwrap_or_default() };
+        let names: Vec<String> = if data.is_null() { Vec::new() } else { (&*(data as *const Puppet)).rig.lock().unwrap().as_ref().map(|r| r.model.morph_names.iter().filter(|n| adjustable(n)).cloned().collect()).unwrap_or_default() };
         if names.is_empty() {
-            (api.obs_properties_add_text)(shapes, c"shapes_none".as_ptr(), c"(No shape keys: no GLB loaded yet, or it has none.)".as_ptr(), obs::OBS_TEXT_INFO);
+            (api.obs_properties_add_text)(shapes, c"shapes_none".as_ptr(), c"(No shape keys to adjust: no GLB loaded yet, or only ARKit and VRM ones.)".as_ptr(), obs::OBS_TEXT_INFO);
         } else {
             (api.obs_properties_add_text)(
                 shapes,
@@ -696,6 +700,14 @@ unsafe fn add_voice_box(props: Ptr, data: Ptr) {
                 (api.obs_properties_add_text)(voice, c"discord_who".as_ptr(), line.as_ptr(), obs::OBS_TEXT_INFO);
             }
         }
+        let lips = (api.obs_properties_add_list)(voice, S_LIPS.as_ptr(), c"Lip sync type (its model's mouth shapes)".as_ptr(), obs::OBS_COMBO_TYPE_LIST, obs::OBS_COMBO_FORMAT_STRING);
+        let vrm = cstring(crate::lipsync::LIPS_VRM);
+        let arkit = cstring(crate::lipsync::LIPS_ARKIT);
+        let jaw = cstring(crate::lipsync::LIPS_JAW);
+        (api.obs_property_list_add_string)(lips, c"As the 🎤 Microphone tab (Puppet Configuration)".as_ptr(), c"".as_ptr());
+        (api.obs_property_list_add_string)(lips, c"VRM vowels (Fcl_MTH_A, I, U, E, O, or the Microphone tab's keys)".as_ptr(), vrm.as_ptr());
+        (api.obs_property_list_add_string)(lips, c"ARKit vowels (jawOpen, mouthFunnel, mouthPucker…)".as_ptr(), arkit.as_ptr());
+        (api.obs_property_list_add_string)(lips, c"Open jaw only (no vowels)".as_ptr(), jaw.as_ptr());
         (api.obs_properties_add_float_slider)(voice, S_VOICE_INTENSITY.as_ptr(), c"Voice intensity (how wide it opens the mouth)".as_ptr(), 0.0, 3.0, 0.05);
         (api.obs_properties_add_text)(
             voice,
@@ -1016,6 +1028,12 @@ fn held_key(name: &str) -> CString {
 }
 
 /// A Character's 🙂 Shape keys from its settings onto its rig (those above 0)
+/// A shape key shown in 🙂 Shape keys: not one of ARKit's or VRM's (Fcl_…),
+/// which the face, the voice and the animations drive
+fn adjustable(name: &str) -> bool {
+    crate::tracking::arkit_index(name).is_none() && !name.starts_with("Fcl_")
+}
+
 fn hold_shapes(rig: &mut Rig, settings: Ptr) {
     let api = obs::api();
     rig.held = rig
@@ -1023,6 +1041,7 @@ fn hold_shapes(rig: &mut Rig, settings: Ptr) {
         .morph_names
         .iter()
         .enumerate()
+        .filter(|(_, n)| adjustable(n))
         .filter_map(|(i, n)| {
             let w = unsafe { (api.obs_data_get_double)(settings, held_key(n).as_ptr()) } as f32;
             (w > 0.0).then_some((i, w.min(1.0)))
@@ -1740,6 +1759,7 @@ unsafe fn make(settings: Ptr, source: Ptr, character: bool) -> Ptr {
         colors_shown: Mutex::new(HashMap::new()),
         show_colliders: std::sync::atomic::AtomicBool::new(false),
         voice: Mutex::new((String::new(), 1.0)),
+        lips: Mutex::new(String::new()),
         size: Mutex::new(1.0),
         capsules: Mutex::new(Vec::new()),
         width: AtomicU32::new(1080),
@@ -1948,6 +1968,7 @@ unsafe extern "C" fn update(data: Ptr, settings: Ptr) {
         v => v,
     };
     *puppet.voice.lock().unwrap() = (voice, unsafe { (api.obs_data_get_double)(settings, S_VOICE_INTENSITY.as_ptr()) } as f32);
+    *puppet.lips.lock().unwrap() = get_string(settings, S_LIPS);
     // 🌍 The IP notice holds for the meeting point it was agreed to: ticked,
     // that one's kept; another link given since, it's asked again
     {
@@ -2550,6 +2571,7 @@ unsafe extern "C" fn video_tick(data: Ptr, dt: f32) {
             rig.hidden = (0..n).map(|l| fade.get(l).copied().unwrap_or(1.0) <= 0.0 || rig.look.layers.iter().any(|&(k, v)| k == l && v <= 0.0)).collect();
         }
         rig.voice = puppet.voice.lock().unwrap().clone();
+        rig.lips = puppet.lips.lock().unwrap().clone();
         // 🌍 A Character moved by a friend: their tracking (their height,
         // their mirror, the controller or desk their Arms are on); else its animation
         rig.link_mouth = friend.as_ref().and_then(|f| f.mouth);

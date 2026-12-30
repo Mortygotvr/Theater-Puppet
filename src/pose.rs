@@ -214,14 +214,107 @@ pub struct Palette {
     pub inverse_bind: Vec<Mat4>,
     pub joints: Vec<[f32; 4]>,
     pub weights: Vec<[f32; 4]>,
+    /// Shared with the model's other primitives of the same group, the same
+    /// palette for all of them: ALL_OF_IT (the whole model's), or a skin's
+    /// number (that skin's)
+    pub group: Option<usize>,
+}
+
+/// Palette::group of a palette with every bone of the model
+pub const ALL_OF_IT: usize = usize::MAX;
+
+/// Every bone the model's primitives are on, in one palette, when they fit
+/// in MAX_BONES: each skin's joints (in its own order, from where it starts),
+/// and each node a primitive is on by itself
+struct Shared {
+    nodes: Vec<usize>,
+    inverse_bind: Vec<Mat4>,
+    /// Where each skin's joints start (by its number; None: no primitive on it)
+    skin_start: Vec<Option<usize>>,
+    node_at: std::collections::HashMap<usize, usize>,
+}
+
+fn shared(model: &Model) -> Option<Shared> {
+    let mut sh = Shared { nodes: Vec::new(), inverse_bind: Vec::new(), skin_start: vec![None; model.skins.len()], node_at: std::collections::HashMap::new() };
+    for prim in &model.primitives {
+        match &prim.binding {
+            Binding::Skin { skin, .. } => {
+                let s = model.skins.get(*skin)?;
+                if s.inverse_bind.len() < s.joints.len() {
+                    return None;
+                }
+                if sh.skin_start[*skin].is_none() {
+                    sh.skin_start[*skin] = Some(sh.nodes.len());
+                    sh.nodes.extend_from_slice(&s.joints);
+                    sh.inverse_bind.extend_from_slice(&s.inverse_bind[..s.joints.len()]);
+                }
+            }
+            Binding::Node { node, .. } => {
+                if !sh.node_at.contains_key(node) {
+                    sh.node_at.insert(*node, sh.nodes.len());
+                    sh.nodes.push(*node);
+                    sh.inverse_bind.push(Mat4::IDENTITY);
+                }
+            }
+        }
+        if sh.nodes.len() > MAX_BONES {
+            return None;
+        }
+    }
+    Some(sh)
 }
 
 /// Primitive `k`'s palette; None when it uses more than MAX_BONES bones (it's
-/// skinned on the CPU)
+/// skinned on the CPU). Every bone of the model when they fit, so all its
+/// primitives share one palette (sent to the GPU once for all of them, not
+/// again for each); else its skin's, when that fits (shared by the
+/// primitives on that skin); else the bones this primitive uses. Each
+/// vertex has the same bones and weights every way, only numbered otherwise
 pub fn palette(model: &Model, k: usize) -> Option<Palette> {
     let prim = &model.primitives[k];
-    match &prim.binding {
-        Binding::Node { node, positions, .. } => Some(Palette { nodes: vec![*node], inverse_bind: vec![Mat4::IDENTITY], joints: vec![[0.0; 4]; positions.len()], weights: vec![[1.0, 0.0, 0.0, 0.0]; positions.len()] }),
+    // Every bone of the model
+    if let Some(sh) = shared(model) {
+        let (joints, weights) = match &prim.binding {
+            Binding::Node { node, positions, .. } => (vec![[sh.node_at[node] as f32, 0.0, 0.0, 0.0]; positions.len()], vec![[1.0, 0.0, 0.0, 0.0]; positions.len()]),
+            Binding::Skin { skin, joints, weights, .. } => renumbered(joints, weights, model.skins[*skin].joints.len(), sh.skin_start[*skin].unwrap_or(0)),
+        };
+        return Some(Palette { nodes: sh.nodes, inverse_bind: sh.inverse_bind, joints, weights, group: Some(ALL_OF_IT) });
+    }
+    // Its skin's
+    if let Binding::Skin { skin, joints, weights, .. } = &prim.binding
+        && let Some(s) = model.skins.get(*skin).filter(|s| s.joints.len() <= MAX_BONES && s.inverse_bind.len() >= s.joints.len())
+    {
+        let (joints, weights) = renumbered(joints, weights, s.joints.len(), 0);
+        return Some(Palette { nodes: s.joints.clone(), inverse_bind: s.inverse_bind[..s.joints.len()].to_vec(), joints, weights, group: Some(*skin) });
+    }
+    own_palette(model, k)
+}
+
+/// A skin's joints and weights as a palette with its `count` joints from
+/// `start` on numbers them (a joint the skin hasn't counts for nothing, as
+/// on the CPU)
+fn renumbered(joints: &[[u16; 4]], weights: &[[f32; 4]], count: usize, start: usize) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+    joints
+        .iter()
+        .zip(weights)
+        .map(|(j, w)| {
+            let (mut lj, mut lw) = ([0.0f32; 4], [0.0f32; 4]);
+            for c in 0..4 {
+                if w[c] > 0.0 && (j[c] as usize) < count {
+                    lj[c] = (start + j[c] as usize) as f32;
+                    lw[c] = w[c];
+                }
+            }
+            (lj, lw)
+        })
+        .unzip()
+}
+
+/// The bones primitive `k` uses, numbered from 0: a palette of its own
+/// (None past MAX_BONES)
+fn own_palette(model: &Model, k: usize) -> Option<Palette> {
+    match &model.primitives[k].binding {
+        Binding::Node { node, positions, .. } => Some(Palette { nodes: vec![*node], inverse_bind: vec![Mat4::IDENTITY], joints: vec![[0.0; 4]; positions.len()], weights: vec![[1.0, 0.0, 0.0, 0.0]; positions.len()], group: None }),
         Binding::Skin { skin, joints, weights, .. } => {
             let s = model.skins.get(*skin)?;
             let mut number: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
@@ -246,7 +339,7 @@ pub fn palette(model: &Model, k: usize) -> Option<Palette> {
                 out_j.push(lj);
                 out_w.push(lw);
             }
-            (nodes.len() <= MAX_BONES).then_some(Palette { nodes, inverse_bind, joints: out_j, weights: out_w })
+            (nodes.len() <= MAX_BONES).then_some(Palette { nodes, inverse_bind, joints: out_j, weights: out_w, group: None })
         }
     }
 }
@@ -432,5 +525,51 @@ mod tests {
         }
         println!("{on_gpu} of {} primitives on the GPU; furthest apart {worst_p} m, normals {worst_n}", model.primitives.len());
         assert!(worst_p < 1e-4 && worst_n < 1e-3, "{worst_p} {worst_n}");
+    }
+
+    /// A palette shared by the whole model (or a skin) gives every vertex
+    /// the very bones and weights its own palette gave it: for each joint
+    /// it weighs, the same matrix to the bit, so the GPU skins it the same.
+    /// The gamepad and the desk (parts each on its node), and
+    /// THEATER_PUPPET_GLB's avatar when given
+    #[test]
+    fn shared_palettes_weigh_the_same_bones() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut paths = vec![root.join("controller/gamepad.glb"), root.join("controller/desk.glb")];
+        if let Ok(p) = std::env::var("THEATER_PUPPET_GLB") {
+            paths.push(p.into());
+        }
+        for path in paths {
+            let model = crate::model::load(&path).unwrap();
+            let mut pose = Pose::rest(&model);
+            for (name, deg) in [("LeftArm", -60f32), ("Head", 20.0)] {
+                if let Some(n) = model.node(name) {
+                    pose.rotate_in_world(&model, n, Quat::from_rotation_z(deg.to_radians()));
+                    pose.update_world(&model);
+                }
+            }
+            let matrices = |p: &Palette| -> Vec<Mat4> { p.nodes.iter().zip(&p.inverse_bind).map(|(&n, ib)| pose.world[n] * *ib).collect() };
+            let mut shared = 0;
+            for k in 0..model.primitives.len() {
+                let (own, new) = (own_palette(&model, k), palette(&model, k));
+                // (On the GPU or the CPU as before)
+                assert_eq!(own.is_some(), new.is_some(), "{} primitive {k}", path.display());
+                let (Some(own), Some(new)) = (own, new) else { continue };
+                shared += new.group.is_some() as usize;
+                assert!(new.nodes.len() <= MAX_BONES);
+                let (a, b) = (matrices(&own), matrices(&new));
+                for i in 0..own.joints.len() {
+                    for c in 0..4 {
+                        assert_eq!(own.weights[i][c].to_bits(), new.weights[i][c].to_bits());
+                        if own.weights[i][c] != 0.0 {
+                            let (ma, mb) = (a[own.joints[i][c] as usize], b[new.joints[i][c] as usize]);
+                            assert_eq!(ma.to_cols_array().map(f32::to_bits), mb.to_cols_array().map(f32::to_bits), "{} primitive {k} vertex {i}", path.display());
+                        }
+                    }
+                }
+            }
+            println!("{}: {} primitives, {shared} on a shared palette", path.display(), model.primitives.len());
+            assert!(shared > 0);
+        }
     }
 }

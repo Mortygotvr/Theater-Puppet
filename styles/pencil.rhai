@@ -23,9 +23,10 @@ float hash(float2 p)
 }
 
 // The material's normal map: how the surface leans there, along its texture
+// (its one level: read without the pixel's gradients, so only where drawn)
 float2 lean(float2 uv)
 {
-	return (normal_tex.Sample(normal_sampler, uv).xy * 2.0 - 1.0) * normal_scale;
+	return (normal_tex.SampleLevel(normal_sampler, uv, 0.0).xy * 2.0 - 1.0) * normal_scale;
 }
 
 float4 style(Surface s, float4 c)
@@ -91,23 +92,40 @@ float4 style(Surface s, float4 c)
 	float2 at = (s.uv - uv_place.zw) / place;
 	float2 right = ddx(at);
 	float2 down = ddy(at);
-	float2 l0 = lean(at - right);
-	float2 r0 = lean(at + right);
-	float2 u0 = lean(at - down);
-	float2 d0 = lean(at + down);
-	float2 lu = lean(at - right - down);
-	float2 ru = lean(at + right - down);
-	float2 ld = lean(at - right + down);
-	float2 rd = lean(at + right + down);
+	float2 far_r = right * 9.0;
+	float2 far_d = down * 9.0;
+	// The map around the pixel, read only where the relief is drawn (a material
+	// with a normal map, relief on: elsewhere none of it shows, and 0 stands in)
+	float drawn = saturate(use_normal) * saturate(relief * 2.0);
+	float2 c0 = float2(0.0, 0.0);
+	float2 l0 = c0, r0 = c0, u0 = c0, d0 = c0, lu = c0, ru = c0, ld = c0, rd = c0;
+	float2 ar0 = c0, ar1 = c0, ar2 = c0, ar3 = c0, ar4 = c0, ar5 = c0, ar6 = c0, ar7 = c0;
+	if (drawn > 0.0) {
+		c0 = lean(at);
+		l0 = lean(at - right);
+		r0 = lean(at + right);
+		u0 = lean(at - down);
+		d0 = lean(at + down);
+		lu = lean(at - right - down);
+		ru = lean(at + right - down);
+		ld = lean(at - right + down);
+		rd = lean(at + right + down);
+		ar0 = lean(at - far_r);
+		ar1 = lean(at + far_r);
+		ar2 = lean(at - far_d);
+		ar3 = lean(at + far_d);
+		ar4 = lean(at + (far_r + far_d) * 0.6);
+		ar5 = lean(at - (far_r + far_d) * 0.6);
+		ar6 = lean(at + (far_r - far_d) * 0.6);
+		ar7 = lean(at - (far_r - far_d) * 0.6);
+	}
 	float2 turn_x = (ru + r0 * 2.0 + rd - lu - l0 * 2.0 - ld) * 0.25;
 	float2 turn_y = (ld + d0 * 2.0 + rd - lu - u0 * 2.0 - ru) * 0.25;
 	float turn = sqrt(dot(turn_x, turn_x) + dot(turn_y, turn_y));
-	float2 mean = (lean(at) * 2.0 + l0 + r0 + u0 + d0 + (lu + ru + ld + rd) * 0.5) / 8.0;
+	float2 mean = (c0 * 2.0 + l0 + r0 + u0 + d0 + (lu + ru + ld + rd) * 0.5) / 8.0;
 	// Against what's around it: a broad curve in the map isn't carving
-	float2 far_r = right * 9.0;
-	float2 far_d = down * 9.0;
-	float2 around = lean(at - far_r) + lean(at + far_r) + lean(at - far_d) + lean(at + far_d);
-	around += lean(at + (far_r + far_d) * 0.6) + lean(at - (far_r + far_d) * 0.6) + lean(at + (far_r - far_d) * 0.6) + lean(at - (far_r - far_d) * 0.6);
+	float2 around = ar0 + ar1 + ar2 + ar3;
+	around += ar4 + ar5 + ar6 + ar7;
 	mean -= around / 8.0;
 	// Which way it leans in the picture (right, down), and the light's way there
 	float2 along_u = float2(right.x, down.x);
@@ -116,7 +134,6 @@ float4 style(Surface s, float4 c)
 	float3 across = normalize(cross(float3(0.0, 1.0, 0.0), s.view) + float3(1e-5, 0.0, 0.0));
 	float2 from = float2(dot(s.light, across), -dot(s.light, cross(s.view, across))) + float2(-0.05, -0.1);
 	float facing = dot(leans, from) * rsqrt(max(dot(from, from), 1e-6));
-	float drawn = saturate(use_normal) * saturate(relief * 2.0);
 	// The higher, the fainter the detail it still draws
 	float faint = lerp(0.3, 0.06, relief);
 	col = lerp(col, col * 0.55, smoothstep(faint, faint * 1.3, -facing) * drawn);

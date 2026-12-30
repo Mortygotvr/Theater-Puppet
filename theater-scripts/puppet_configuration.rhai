@@ -460,6 +460,12 @@ fn ui(ui) {
             ui.small("The address: the Steam Frame's, with Theater Frame on it (or the PC's that runs VRtoUnity: no eyes from there).");
             cfg_slider(ui, c, "telemetry_scale", "Scale (reach)", 0.5, 3.0);
             cfg_slider(ui, c, "telemetry_brows", "Eyebrows (from your eyes)", 0.0, 1.5);
+            ui.label("Eyes, fitted to you (Theater Frame):");
+            cfg_slider(ui, c, "telemetry_iris_above", "Iris shown above, open (pixels): more = less open", 10.0, 45.0);
+            cfg_slider(ui, c, "telemetry_iris_below", "Iris shown below, open (pixels): more = squints sooner", 5.0, 25.0);
+            cfg_slider(ui, c, "telemetry_gaze_up", "Gaze up (+) or down (-), degrees", -30.0, 30.0);
+            cfg_slider(ui, c, "telemetry_gaze_right", "Gaze right (+) or left (-), degrees", -30.0, 30.0);
+            cfg_slider(ui, c, "telemetry_gaze_strength", "Gaze strength", 0.5, 3.0);
             ui.label(`T-pose: ${s.telemetry_calibration}`);
             ui.row();
             if ui.button("Calibrate (press both triggers)") { tracking(#{ action: "telemetry_calibrate", now: false }); }
@@ -589,6 +595,7 @@ fn ui(ui) {
             let don = ui.checkbox("On: avatars set to a person in a Discord call move as they talk", d.enabled);
             if don != d.enabled { set_cfg(#{ discord: #{ enabled: don } }); }
             ui.small(`Now: ${s.discord_status}`);
+            ui.small(`Audio: ${s.discord_sound_status}`);
             ui.separator();
             ui.strong("The voice channel (the room)");
             ui.row();
@@ -606,6 +613,16 @@ fn ui(ui) {
             ui.end();
             ui.small("In Discord: Settings → Advanced → Developer Mode on, then right-click the voice channel → Copy Channel ID. Several: commas between. The Discord app must be running on this PC.");
             ui.separator();
+            ui.strong("Audio source");
+            let pairs = [["", "(none)"]];
+            for a in this.lists.audio { pairs.push([a, a]); }
+            if d.source != "" && !this.lists.audio.contains(d.source) { pairs.push([d.source, `${d.source} (not in OBS now)`]); }
+            let v = pick(ui, "Audio source", d.source, pairs);
+            if v != d.source { set_cfg(#{ discord: #{ source: v } }); }
+            ui.separator();
+            let tg = pick(ui, "Several talking at once", d.together, [["flap", "Each jaw flaps open and shut"], ["hold", "Each jaw held open"]]);
+            if tg != d.together { set_cfg(#{ discord: #{ together: tg } }); }
+            ui.separator();
             ui.strong("Who's who");
             ui.small("Each avatar (a Theater Puppet or a Puppet Character): its source properties → 🎤 Voice → \"💬 Discord: the user number below\", and the person's Discord user number (in Discord: right-click them → Copy User ID).");
             if s.discord_people.len() > 0 {
@@ -614,17 +631,6 @@ fn ui(ui) {
                     ui.small(`   ${p[1]}: ${p[0]}`);
                 }
             }
-            ui.separator();
-            ui.strong("Their mouths");
-            let pairs = [["", "(none: mouths only flap while their person talks)"]];
-            for a in this.lists.audio { pairs.push([a, a]); }
-            if d.source != "" && !this.lists.audio.contains(d.source) { pairs.push([d.source, `${d.source} (not in OBS now)`]); }
-            let v = pick(ui, "Discord's sound", d.source, pairs);
-            if v != d.source { set_cfg(#{ discord: #{ source: v } }); }
-            ui.small(`Now: ${s.discord_sound_status}`);
-            ui.small("An Application Audio Capture of Discord in OBS. Heard as the 🎤 Microphone tab's settings say (gate, smoothing, vowels, shapes); each avatar's width is its own Voice intensity.");
-            let tg = pick(ui, "Several talking at once", d.together, [["flap", "Each jaw flaps open and shut"], ["hold", "Each jaw held open"]]);
-            if tg != d.together { set_cfg(#{ discord: #{ together: tg } }); }
         },
         "Network" => {
             input_on(ui, c, "network", "Input from another computer (its keyboard, mouse and controller)");

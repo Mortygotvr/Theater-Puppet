@@ -229,6 +229,8 @@ struct Params {
     uv_place: Ptr,
     tile_mix: Ptr,
     env: Ptr,
+    /// The sky's values the same for every pixel, worked out once a frame (Gpu::env_pre)
+    env_pre: Ptr,
     env_strength: Ptr,
     env_flat: Ptr,
     env_turn: Ptr,
@@ -312,6 +314,8 @@ struct FrameValues<'a> {
     frame: &'a Frame,
     /// The reflection (the picture draw only)
     reflection: Option<Reflection>,
+    /// Its values the same for every pixel (Gpu::env_pre), when it needs them
+    env_pre: Ptr,
 }
 
 fn seconds() -> f32 {
@@ -358,6 +362,7 @@ impl Shader {
             uv_place: p("uv_place"),
             tile_mix: p("tile_mix"),
             env: p("env"),
+            env_pre: p("env_pre"),
             env_strength: p("env_strength"),
             env_flat: p("env_flat"),
             env_turn: p("env_turn"),
@@ -426,6 +431,9 @@ impl Shader {
                 for (param, v) in [p.env_steps, p.env_soft, p.env_size, p.env_color, p.env_gloss].into_iter().zip(r.drawn) {
                     (api.gs_effect_set_float)(param, v);
                 }
+                if !v.env_pre.is_null() {
+                    (api.gs_effect_set_texture)(p.env_pre, v.env_pre);
+                }
             }
             self.set_uniforms(v.frame);
         }
@@ -492,8 +500,21 @@ struct Mesh {
     /// with no bones, they come skinned (too many bones for the GPU)
     gpu: bool,
     bones: Vec<(usize, Mat4)>,
-    /// Its palette for the shader (MAX_BONES matrices, as OBS takes them)
-    palette: std::sync::Mutex<Vec<[f32; 16]>>,
+    /// Its palette's group (pose::Palette::group: the whole model's, or its
+    /// skin's): the model's other meshes in that group share the palette,
+    /// worked out once a pose (write_pose)
+    group: Option<usize>,
+    /// Its palette for the shader (MAX_BONES matrices, as OBS takes them);
+    /// one for all the meshes of its group, so a draw after another of them
+    /// sends no bones (set_palette)
+    palette: std::sync::Mutex<std::sync::Arc<Vec<[f32; 16]>>>,
+}
+
+/// The palette of a mesh whose vertices come posed (none of its own bones):
+/// one for all of them, so they send none after each other (set_palette)
+fn unposed_palette() -> std::sync::Arc<Vec<[f32; 16]>> {
+    static ONE: std::sync::OnceLock<std::sync::Arc<Vec<[f32; 16]>>> = std::sync::OnceLock::new();
+    ONE.get_or_init(|| std::sync::Arc::new(palette_of(std::iter::empty()))).clone()
 }
 
 /// The palette's matrices as the shader takes them (transposed, as OBS does
@@ -661,6 +682,8 @@ fn make_meshes(model: &Model, layer: usize, materials: usize, gpu: bool) -> Vec<
     let mut meshes = Vec::new();
     let straight = crate::blocks::straighten(model);
     let rest_world = gpu.then(|| crate::pose::Pose::rest(model).world);
+    // (The meshes of one palette group share its palette from the start, as after each pose)
+    let mut firsts: Vec<(usize, std::sync::Arc<Vec<[f32; 16]>>)> = Vec::new();
     for (prim, p) in model.primitives.iter().enumerate() {
         let n = p.positions.len();
         // Skinned on the GPU: its own vertices (before its bones), its bones and weights
@@ -677,9 +700,19 @@ fn make_meshes(model: &Model, layer: usize, materials: usize, gpu: bool) -> Vec<
             None => (vec![[0.0; 4]; n], vec![[1.0, 0.0, 0.0, 0.0]; n]),
         };
         let bones: Vec<(usize, Mat4)> = palette.as_ref().map(|pal| pal.nodes.iter().copied().zip(pal.inverse_bind.iter().copied()).collect()).unwrap_or_default();
+        let group = palette.as_ref().and_then(|p| p.group);
         let first = match &rest_world {
-            Some(world) if !bones.is_empty() => palette_of(bones.iter().map(|(node, ib)| world[*node] * *ib)),
-            _ => palette_of(std::iter::empty()),
+            Some(world) if !bones.is_empty() => match group.and_then(|g| firsts.iter().find(|(h, _)| *h == g)) {
+                Some((_, p)) => p.clone(),
+                None => {
+                    let p = std::sync::Arc::new(palette_of(bones.iter().map(|(node, ib)| world[*node] * *ib)));
+                    if let Some(g) = group {
+                        firsts.push((g, p.clone()));
+                    }
+                    p
+                }
+            },
+            _ => unposed_palette(),
         };
         let welded = weld(&p.positions);
         let vb = unsafe {
@@ -737,6 +770,7 @@ fn make_meshes(model: &Model, layer: usize, materials: usize, gpu: bool) -> Vec<
             weld: welded,
             gpu,
             bones,
+            group,
             palette: std::sync::Mutex::new(first),
         });
     }
@@ -760,17 +794,31 @@ fn write_vertices<'a>(meshes: impl Iterator<Item = &'a Mesh>, points: &[Vec<[f32
 }
 
 /// A pose (pose.rs) onto meshes posed on the GPU: their palettes, and the
-/// vertices that changed
+/// vertices that changed. (`meshes`: one model's; the meshes of one group,
+/// the whole model or a skin, get one palette: the matrices each would have
+/// had, numbered as the group numbers them)
 fn write_pose<'a>(meshes: impl Iterator<Item = &'a Mesh>, frame: &crate::pose::PoseFrame) {
+    let mut groups: Vec<(usize, std::sync::Arc<Vec<[f32; 16]>>)> = Vec::new();
+    let mut placed: Option<std::sync::Arc<Vec<[f32; 16]>>> = None;
+    let own = |mesh: &Mesh| std::sync::Arc::new(palette_of(mesh.bones.iter().map(|(node, ib)| frame.root * frame.world.get(*node).copied().unwrap_or(Mat4::IDENTITY) * *ib)));
     for mesh in meshes.filter(|m| m.gpu) {
         if let Some(Some((p, n))) = frame.vertices.get(mesh.prim) {
             write_mesh(mesh, p, n);
         }
         let palette = if mesh.bones.is_empty() {
             // Skinned on the CPU: only placed
-            palette_of(std::iter::once(frame.root))
+            placed.get_or_insert_with(|| std::sync::Arc::new(palette_of(std::iter::once(frame.root)))).clone()
+        } else if let Some(group) = mesh.group {
+            match groups.iter().find(|(g, _)| *g == group) {
+                Some((_, p)) => p.clone(),
+                None => {
+                    let p = own(mesh);
+                    groups.push((group, p.clone()));
+                    p
+                }
+            }
         } else {
-            palette_of(mesh.bones.iter().map(|(node, ib)| frame.root * frame.world.get(*node).copied().unwrap_or(Mat4::IDENTITY) * *ib))
+            own(mesh)
         };
         *mesh.palette.lock().unwrap() = palette;
     }
@@ -792,12 +840,20 @@ struct Draw<'a> {
     place: [f32; 4],
 }
 
-/// A mesh's palette for its next draw (`param`: the shader's `bones`)
-unsafe fn set_palette(param: Ptr, mesh: &Mesh) {
+/// A mesh's palette for its next draw (`param`: the shader's `bones`).
+/// `last`: the palette the technique has (0 none yet): the same one, as the
+/// meshes of one group share, is already there (OBS keeps a value until the
+/// technique ends), and sending it again cost each draw its bones
+unsafe fn set_palette(param: Ptr, mesh: &Mesh, last: &mut usize) {
     if param.is_null() {
         return;
     }
     let palette = mesh.palette.lock().unwrap();
+    let at = std::sync::Arc::as_ptr(&palette) as usize;
+    if *last == at {
+        return;
+    }
+    *last = at;
     unsafe { (obs::api().gs_effect_set_val)(param, palette.as_ptr() as *const _, palette.len() * std::mem::size_of::<[f32; 16]>()) };
 }
 
@@ -882,6 +938,8 @@ pub struct Gpu {
     pub part_fade: std::sync::Mutex<Vec<((usize, usize), f32)>>,
     /// Where a reflection source is drawn (render_source)
     env_rt: Ptr,
+    /// Its values the same for every pixel, once a frame (env_pre)
+    env_pre_rt: Ptr,
     /// Anti-aliasing at 4x: the picture halved once on its way down; and
     /// halved to the size shown (shrunk before the ink and FXAA)
     down: Ptr,
@@ -1080,6 +1138,8 @@ impl Gpu {
         let parts_rt = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_Z24_S8) };
         let depth_rt = unsafe { (api.gs_texrender_create)(obs::GS_R32F, obs::GS_Z24_S8) };
         let env_rt = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
+        // (Full floats: the values as the shader worked them out)
+        let env_pre_rt = unsafe { (api.gs_texrender_create)(obs::GS_RGBA32F, obs::GS_ZS_NONE) };
         let down = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
         let down1 = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
         let fxaa_rt = unsafe { (api.gs_texrender_create)(obs::GS_RGBA, obs::GS_ZS_NONE) };
@@ -1128,6 +1188,7 @@ impl Gpu {
             unpremultiply,
             parts_rt,
             env_rt,
+            env_pre_rt,
             down,
             down1,
             fxaa,
@@ -1177,15 +1238,21 @@ impl Gpu {
         } else {
             self.taa_state.lock().unwrap().valid = false;
         }
+        // The sky's values the same for every pixel, once (its looks that use
+        // them: cel, flat, blobs, streaks); without them, no reflection
+        let mut reflection = reflection.filter(|r| !r.texture.is_null() && r.strength > 0.0);
+        let mut env_pre: Ptr = std::ptr::null_mut();
+        if let Some(r) = reflection.filter(|r| r.mode >= 1.5 && !(4.5..5.5).contains(&r.mode)) {
+            match unsafe { self.env_pre(shader, r, frame) } {
+                Some(t) => env_pre = t,
+                None => reflection = None,
+            }
+        }
         unsafe {
             (api.gs_texrender_reset)(self.target);
             if (api.gs_texrender_begin)(self.target, width, height) {
-                (api.gs_clear)(obs::GS_CLEAR_COLOR | obs::GS_CLEAR_DEPTH, &[0.0; 4], 1.0, 0);
                 (api.gs_blend_state_push)();
                 let cull = (api.gs_get_cull_mode)();
-                (api.gs_set_cull_mode)(obs::GS_NEITHER);
-                (api.gs_enable_depth_test)(true);
-                (api.gs_depth_function)(obs::GS_LESS);
                 let values = FrameValues {
                     // Transposed, as OBS does with its own ViewProj before it reaches the shader
                     mvp: cam.mvp.transpose().to_cols_array(),
@@ -1195,17 +1262,9 @@ impl Gpu {
                     time: seconds(),
                     frame,
                     reflection,
+                    env_pre,
                 };
-
-                // Solid and cut-out, then the outline around them, then the blended ones
-                (api.gs_enable_blending)(false);
-                self.pass(shader, &values, c"Draw", |m| m.alpha != Alpha::Blend);
-                if frame.outline_width > 0.0 {
-                    self.pass(shader, &values, c"Outline", |m| m.alpha != Alpha::Blend);
-                }
-                (api.gs_enable_blending)(true);
-                (api.gs_blend_function_separate)(obs::GS_BLEND_SRCALPHA, obs::GS_BLEND_INVSRCALPHA, obs::GS_BLEND_ONE, obs::GS_BLEND_INVSRCALPHA);
-                self.pass(shader, &values, c"Draw", |m| m.alpha == Alpha::Blend);
+                self.draw_scene(shader, &values);
                 // The colliders, over everything (inside the mesh too)
                 let capsules = self.capsules.lock().unwrap().clone();
                 if !capsules.is_empty() {
@@ -1263,6 +1322,7 @@ impl Gpu {
             // fewer pixels; the lines' widths and wobble stay as they were)
             let mut shrunk = false;
             if aa > 1 && filters.is_empty() && !taa {
+                let _gpu = crate::timing::gpu("shrink");
                 if let Some(t) = self.shrink(texture, out_w, out_h, aa) {
                     texture = t;
                     shrunk = true;
@@ -1271,17 +1331,20 @@ impl Gpu {
             let (pw, ph) = if shrunk { (out_w, out_h) } else { (width, height) };
             // The avatar's normals and distances: for the ink lines, and filters asking for them
             let gbuf = if frame.lines.width > 0.0 || filters.iter().any(|f| f.wants_gbuf) {
+                let _gpu = crate::timing::gpu("normals for the lines");
                 self.gbuffer(pw, ph, &cam, shader, frame)
             } else {
                 None
             };
             if let (true, Some(g)) = (frame.lines.width > 0.0, gbuf) {
+                let _gpu = crate::timing::gpu("ink lines");
                 if let Some(inked) = self.ink(texture, g, pw, ph, aa as f32, frame, (width, height)) {
                     texture = inked;
                 }
             }
             // Anti-aliasing on the picture (before the filters: they get it smooth)
             if taa {
+                let _gpu = crate::timing::gpu("taa");
                 let mut st = self.taa_state.lock().unwrap();
                 let next = 1 - st.last;
                 let history = if st.valid { (api.gs_texrender_get_texture)(self.taa_rt[st.last]) } else { std::ptr::null_mut() };
@@ -1297,6 +1360,7 @@ impl Gpu {
                     st.valid = true;
                 }
             } else if method == AntiAlias::Fxaa && !self.fxaa.is_null() && !self.fxaa_rt.is_null() {
+                let _gpu = crate::timing::gpu("fxaa");
                 if let Some(t) = self.post(self.fxaa, self.fxaa_rt, texture, pw, ph, || {}) {
                     texture = t;
                 }
@@ -1306,6 +1370,7 @@ impl Gpu {
             // (Two textures in turn: each step reads the one the last wrote)
             let mut premultiplied = true;
             let mut turn = 0;
+            let filtering = (!filters.is_empty()).then(|| crate::timing::gpu("filters"));
             for f in filters {
                 if premultiplied {
                     if let Some(t) = self.run_effect(self.unpremultiply, &[], texture, None, width, height, turn % 2) {
@@ -1319,6 +1384,7 @@ impl Gpu {
                     premultiplied = f.premultiplied;
                 }
             }
+            drop(filtering);
             if crate::snapshot::wanted() {
                 crate::snapshot::save(texture, pw, ph);
             }
@@ -1326,10 +1392,12 @@ impl Gpu {
             // 4x: halved first (each step down by 2 is a straight average of
             // 2x2 pixels, the bilinear sample landing between them)
             if aa == 4 && !shrunk {
+                let _gpu = crate::timing::gpu("halve");
                 if let Some(t) = self.halve(self.down, texture, out_w * 2, out_h * 2) {
                     texture = t;
                 }
             }
+            let _gpu = crate::timing::gpu("into OBS");
             (api.gs_blend_state_push)();
             (api.gs_enable_blending)(true);
             if premultiplied {
@@ -1342,6 +1410,58 @@ impl Gpu {
                 (api.gs_draw_sprite)(texture, 0, out_w, out_h);
             }
             (api.gs_blend_state_pop)();
+        }
+    }
+
+    /// The avatar into the target begun, cleared first: the solid and
+    /// cut-out materials, the outline around them, then the blended ones.
+    /// The solid ones twice: first only how near each pixel's surface is (no
+    /// colour: cheap; the same depths, the same pixels kept and dropped as
+    /// the picture's pass), then the picture, each pixel worked out once:
+    /// only what's nearest there passes, and of what's as near, the first
+    /// drawn (the stencil), as one pass always drew it.
+    /// Leaves blending and the depth test on.
+    unsafe fn draw_scene(&self, shader: &Shader, values: &FrameValues) {
+        let api = obs::api();
+        let frame = values.frame;
+        unsafe {
+            {
+                let _gpu = crate::timing::gpu("clear");
+                (api.gs_clear)(obs::GS_CLEAR_COLOR | obs::GS_CLEAR_DEPTH | obs::GS_CLEAR_STENCIL, &[0.0; 4], 1.0, 0);
+            }
+            (api.gs_set_cull_mode)(obs::GS_NEITHER);
+            (api.gs_enable_depth_test)(true);
+            (api.gs_depth_function)(obs::GS_LESS);
+            (api.gs_enable_blending)(false);
+            {
+                let _gpu = crate::timing::gpu("depth first");
+                (api.gs_enable_color)(false, false, false, false);
+                // (What's drawn whole: nothing to drop, the cheapest)
+                let whole = |m: &Material, shows: f32| m.alpha == Alpha::Opaque && shows >= 1.0;
+                self.pass_where(shader, values, c"PrepassSolid", whole);
+                self.pass_where(shader, values, c"Prepass", |m, shows| m.alpha != Alpha::Blend && !whole(m, shows));
+                (api.gs_enable_color)(true, true, true, true);
+            }
+            {
+                let _gpu = crate::timing::gpu("solid");
+                (api.gs_depth_function)(obs::GS_EQUAL);
+                (api.gs_enable_stencil_test)(true);
+                (api.gs_stencil_function)(obs::GS_STENCIL_BOTH, obs::GS_EQUAL);
+                (api.gs_stencil_op)(obs::GS_STENCIL_BOTH, obs::GS_KEEP, obs::GS_KEEP, obs::GS_INCR);
+                self.pass(shader, values, c"Draw", |m| m.alpha != Alpha::Blend);
+                (api.gs_stencil_op)(obs::GS_STENCIL_BOTH, obs::GS_KEEP, obs::GS_KEEP, obs::GS_KEEP);
+                (api.gs_stencil_function)(obs::GS_STENCIL_BOTH, obs::GS_ALWAYS);
+                (api.gs_enable_stencil_test)(false);
+                (api.gs_depth_function)(obs::GS_LESS);
+            }
+            if frame.outline_width > 0.0 {
+                let _gpu = crate::timing::gpu("outline");
+                self.pass(shader, values, c"Outline", |m| m.alpha != Alpha::Blend);
+            }
+            (api.gs_enable_blending)(true);
+            (api.gs_blend_function_separate)(obs::GS_BLEND_SRCALPHA, obs::GS_BLEND_INVSRCALPHA, obs::GS_BLEND_ONE, obs::GS_BLEND_INVSRCALPHA);
+            let _gpu = crate::timing::gpu("blended");
+            self.pass(shader, values, c"Draw", |m| m.alpha == Alpha::Blend);
         }
     }
 
@@ -1432,6 +1552,7 @@ impl Gpu {
     /// it draws nothing (IN_REFLECTION). Call on the graphics thread.
     pub fn render_source(&self, source: Ptr) -> Option<Ptr> {
         let api = obs::api();
+        let _gpu = crate::timing::gpu("sky source");
         unsafe {
             let (w, h) = ((api.obs_source_get_width)(source), (api.obs_source_get_height)(source));
             if w == 0 || h == 0 || self.env_rt.is_null() {
@@ -1574,7 +1695,9 @@ impl Gpu {
                 time: seconds(),
                 frame: &Frame::default(),
                 reflection: None,
+                env_pre: std::ptr::null_mut(),
             };
+            let _gpu = crate::timing::gpu("parts map");
             (api.gs_texrender_reset)(self.parts_rt);
             if !(api.gs_texrender_begin)(self.parts_rt, w, h) {
                 return out;
@@ -1601,6 +1724,50 @@ impl Gpu {
             }
         }
         out
+    }
+
+    /// The reflection's values the same for every pixel (puppet.effect's
+    /// env_pre: its overall colour, and env_blob's 14), worked out once into
+    /// a 16 x 1 texture. Its texture, or None.
+    unsafe fn env_pre(&self, shader: &Shader, reflection: Reflection, frame: &Frame) -> Option<Ptr> {
+        let api = obs::api();
+        if self.env_pre_rt.is_null() {
+            return None;
+        }
+        let values = FrameValues { mvp: [0.0; 16], view: [0.0; 16], light: [0.0; 4], light_color: [1.0; 4], eye: [0.0; 4], time: seconds(), frame, reflection: Some(reflection), env_pre: std::ptr::null_mut() };
+        unsafe {
+            let tech = (api.gs_effect_get_technique)(shader.effect, c"EnvPre".as_ptr());
+            if tech.is_null() {
+                return None;
+            }
+            (api.gs_texrender_reset)(self.env_pre_rt);
+            if !(api.gs_texrender_begin)(self.env_pre_rt, 16, 1) {
+                return None;
+            }
+            (api.gs_blend_state_push)();
+            (api.gs_enable_blending)(false);
+            let cull = (api.gs_get_cull_mode)();
+            (api.gs_set_cull_mode)(obs::GS_NEITHER);
+            shader.set_frame(&values);
+            let passes = (api.gs_technique_begin)(tech);
+            for pass in 0..passes {
+                if (api.gs_technique_begin_pass)(tech, pass) {
+                    // The whole texture (clip space: the shader takes it as it is)
+                    (api.gs_render_start)(true);
+                    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                        (api.gs_vertex3f)(x, y, 0.0);
+                    }
+                    (api.gs_render_stop)(obs::GS_TRISTRIP);
+                    (api.gs_technique_end_pass)(tech);
+                }
+            }
+            (api.gs_technique_end)(tech);
+            (api.gs_set_cull_mode)(cull);
+            (api.gs_blend_state_pop)();
+            (api.gs_texrender_end)(self.env_pre_rt);
+            let t = (api.gs_texrender_get_texture)(self.env_pre_rt);
+            (!t.is_null()).then_some(t)
+        }
     }
 
     /// `input` drawn into `target` at `width` x `height` (half its size: each
@@ -1739,7 +1906,9 @@ impl Gpu {
             time: seconds(),
             frame,
             reflection: None,
+            env_pre: std::ptr::null_mut(),
         };
+        let _gpu = crate::timing::gpu("depth map");
         unsafe {
             (api.gs_texrender_reset)(self.depth_rt);
             if !(api.gs_texrender_begin)(self.depth_rt, width, height) {
@@ -1777,6 +1946,7 @@ impl Gpu {
             time: seconds(),
             frame,
             reflection: None,
+            env_pre: std::ptr::null_mut(),
         };
         unsafe {
             (api.gs_texrender_reset)(self.gbuf);
@@ -1813,7 +1983,7 @@ impl Gpu {
     unsafe fn ink(&self, picture: Ptr, gbuf: Ptr, width: u32, height: u32, scale: f32, frame: &Frame, units: (u32, u32)) -> Option<Ptr> {
         let api = obs::api();
         let ink = self.ink.as_ref()?;
-        let values = FrameValues { mvp: [0.0; 16], view: [0.0; 16], light: [0.0; 4], light_color: [1.0; 4], eye: [0.0; 4], time: seconds(), frame, reflection: None };
+        let values = FrameValues { mvp: [0.0; 16], view: [0.0; 16], light: [0.0; 4], light_color: [1.0; 4], eye: [0.0; 4], time: seconds(), frame, reflection: None, env_pre: std::ptr::null_mut() };
         unsafe {
             (api.gs_texrender_reset)(self.inked);
             if !(api.gs_texrender_begin)(self.inked, width, height) {
@@ -1869,6 +2039,12 @@ impl Gpu {
 
     /// Draws the meshes whose material `wanted`, with `technique`
     unsafe fn pass(&self, shader: &Shader, values: &FrameValues, technique: &std::ffi::CStr, wanted: impl Fn(&Material) -> bool) {
+        unsafe { self.pass_where(shader, values, technique, |m, _| wanted(m)) }
+    }
+
+    /// Draws the meshes `wanted` (their material, and how much they show:
+    /// below 1 dissolving), with `technique`
+    unsafe fn pass_where(&self, shader: &Shader, values: &FrameValues, technique: &std::ffi::CStr, wanted: impl Fn(&Material, f32) -> bool) {
         let api = obs::api();
         let colors = self.colors.lock().unwrap().clone();
         let fade = self.fade.lock().unwrap().clone();
@@ -1893,7 +2069,7 @@ impl Gpu {
             let m = &self.materials[mesh.material];
             let part = part_fade.iter().filter(|(k, _)| *k == (mesh.layer, mesh.local_material)).map(|(_, v)| *v).fold(1.0, f32::min);
             let shows = fade.get(mesh.layer).copied().unwrap_or(1.0) * part;
-            if !wanted(m) || shows <= 0.0 || Some(mesh.layer) == skip_layer {
+            if !wanted(m, shows) || shows <= 0.0 || Some(mesh.layer) == skip_layer {
                 continue;
             }
             // Its colour slot's colour, when the slot has one
@@ -1927,7 +2103,7 @@ impl Gpu {
                 let colors = own_colors.get(id).unwrap_or(&colors);
                 for mesh in meshes {
                     let Some(m) = materials.get(mesh.material) else { continue };
-                    if !wanted(m) {
+                    if !wanted(m, *shows) {
                         continue;
                     }
                     let look = m.color_slot.and_then(|s| colors.get(&s)).copied();
@@ -1957,7 +2133,9 @@ impl Gpu {
             // The frame's values once, then each mesh's own: one technique
             // for every mesh (OBS forgets the values when a technique ends)
             shader.set_frame(values);
-            self.set_draw(shader, &items[0]);
+            // (The palette the technique has: the next mesh of the same group sends none)
+            let mut palette = 0;
+            self.set_draw(shader, &items[0], &mut palette);
             shader.log_unset(technique);
             let passes = (api.gs_technique_begin)(tech);
             for pass in 0..passes {
@@ -1966,7 +2144,7 @@ impl Gpu {
                 }
                 for (n, item) in items.iter().enumerate() {
                     if n > 0 || pass > 0 {
-                        self.set_draw(shader, item);
+                        self.set_draw(shader, item, &mut palette);
                         (api.gs_effect_update_params)(shader.effect);
                     }
                     (api.gs_load_vertexbuffer)(item.mesh.vb);
@@ -1980,8 +2158,9 @@ impl Gpu {
     }
 
     /// One mesh's values for its draw: its material, colour, gradient, fade,
-    /// tile and bones (every one a mesh changes, so none is left from the last)
-    unsafe fn set_draw(&self, shader: &Shader, d: &Draw) {
+    /// tile and bones (every one a mesh changes, so none is left from the
+    /// last; the bones only when they aren't the last mesh's: `palette`)
+    unsafe fn set_draw(&self, shader: &Shader, d: &Draw, palette: &mut usize) {
         let api = obs::api();
         let p = &shader.params;
         unsafe {
@@ -1991,7 +2170,7 @@ impl Gpu {
             (api.gs_effect_set_vec4)(p.tile_map, &d.tile);
             (api.gs_effect_set_float)(p.tile_mix, d.mix);
             (api.gs_effect_set_vec4)(p.uv_place, &d.place);
-            set_palette(p.bones, d.mesh);
+            set_palette(p.bones, d.mesh, palette);
         }
     }
 
@@ -2061,7 +2240,7 @@ impl Gpu {
                 (api.gs_texrender_destroy)(self.depth_rt);
             }
             (api.gs_texrender_destroy)(self.env_rt);
-            for t in [self.down, self.down1, self.fxaa_rt, self.taa_rt[0], self.taa_rt[1]] {
+            for t in [self.env_pre_rt, self.down, self.down1, self.fxaa_rt, self.taa_rt[0], self.taa_rt[1]] {
                 if !t.is_null() {
                     (api.gs_texrender_destroy)(t);
                 }

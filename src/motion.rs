@@ -256,6 +256,9 @@ pub struct Rig {
     /// Its voice (the source's 🎤 Voice: "" the microphone, "none",
     /// "discord:<user id>") and how wide that opens its mouth
     pub voice: (String, f32),
+    /// Its lip sync type (the source's 🎤 Voice: lipsync.rs's LIPS_*; "" as
+    /// the 🎤 Microphone tab)
+    pub lips: String,
     /// A friend's microphone's mouth, sent with their tracking (link.rs):
     /// how open, the vowels (its voice "link")
     pub link_mouth: Option<(f32, [f32; 5])>,
@@ -378,6 +381,7 @@ impl Rig {
             chest_last: None,
             thumb_lift: 0.0,
             voice: (String::new(), 1.0),
+            lips: String::new(),
             link_mouth: None,
             held: Vec::new(),
             next_blink: 2.0,
@@ -998,10 +1002,12 @@ impl Rig {
 impl Rig {
     /// The mouth its voice makes now (lipsync.rs), None when shut
     fn heard(&self) -> Option<crate::lipsync::Mouth> {
-        if self.voice.0 == crate::lipsync::VOICE_LINK {
-            return self.link_mouth.map(|(open, vowels)| crate::lipsync::shaped(open * self.voice.1.max(0.0), vowels));
-        }
-        crate::lipsync::mouth_for(&self.voice.0, self.voice.1, self.time)
+        let mouth = if self.voice.0 == crate::lipsync::VOICE_LINK {
+            self.link_mouth.map(|(open, vowels)| crate::lipsync::shaped(open * self.voice.1.max(0.0), vowels))
+        } else {
+            crate::lipsync::mouth_for(&self.voice.0, self.voice.1, self.time)
+        };
+        mouth.map(|m| crate::lipsync::lip_type(m, &self.lips))
     }
 
     /// The microphone's mouth on the shape keys, as the filter's "vowel
@@ -1892,6 +1898,22 @@ mod tests {
         rig.link_mouth = None;
         rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
         assert_eq!(rig.morph[a], 0.0, "nothing sent: shut");
+    }
+
+    /// Its lip sync type: "jaw" opens only the A (the jaw), whatever vowel is heard
+    #[test]
+    fn the_lip_sync_type_is_the_avatars_own() {
+        use crate::lipsync::{LIPS_JAW, VOICE_LINK};
+        let Some(mut rig) = rig() else { return };
+        let config = tracking::config::Config::default();
+        let (a, o) = (rig.model.morph("Fcl_MTH_A").expect("a VRoid avatar"), rig.model.morph("Fcl_MTH_O").expect("a VRoid avatar"));
+        rig.voice = (VOICE_LINK.into(), 1.0);
+        rig.link_mouth = Some((0.8, [0.0, 0.0, 0.0, 0.0, 1.0]));
+        rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
+        assert!(rig.morph[o] > 0.7 && rig.morph[a] == 0.0, "lip sync: its O");
+        rig.lips = LIPS_JAW.into();
+        rig.step_with(1.0 / 60.0, still(), &Snapshot::default(), &config);
+        assert!(rig.morph[a] > 0.7 && rig.morph[o] == 0.0, "open jaw only: its A");
     }
 
     #[test]

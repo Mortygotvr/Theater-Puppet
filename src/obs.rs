@@ -85,6 +85,7 @@ pub const GS_SHADER_PARAM_TEXTURE: u32 = 12;
 pub const GS_R8: u32 = 2;
 pub const GS_RGBA: u32 = 3;
 pub const GS_RGBA16F: u32 = 9;
+pub const GS_RGBA32F: u32 = 10;
 pub const GS_R32F: u32 = 14;
 pub const GS_ZS_NONE: u32 = 0;
 pub const GS_Z24_S8: u32 = 2;
@@ -93,9 +94,17 @@ pub const GS_UNSIGNED_LONG: u32 = 1;
 pub const GS_DYNAMIC: u32 = 1 << 1;
 pub const GS_LINES: u32 = 1;
 pub const GS_TRIS: u32 = 3;
+pub const GS_TRISTRIP: u32 = 4;
 pub const GS_CLEAR_COLOR: u32 = 1 << 0;
 pub const GS_CLEAR_DEPTH: u32 = 1 << 1;
+pub const GS_CLEAR_STENCIL: u32 = 1 << 2;
 pub const GS_LESS: u32 = 1;
+pub const GS_EQUAL: u32 = 3;
+pub const GS_ALWAYS: u32 = 7;
+// gs_stencil_side, gs_stencil_op_type
+pub const GS_STENCIL_BOTH: u32 = 3;
+pub const GS_KEEP: u32 = 0;
+pub const GS_INCR: u32 = 3;
 pub const GS_NEITHER: u32 = 2;
 pub const GS_BLEND_ONE: u32 = 1;
 pub const GS_BLEND_SRCALPHA: u32 = 4;
@@ -236,6 +245,11 @@ api! {
     gs_ortho: fn(f32, f32, f32, f32, f32, f32);
     gs_enable_depth_test: fn(bool);
     gs_depth_function: fn(u32);
+    // The depth pre-pass (render.rs draw): no colour, then only the nearest, the first drawn
+    gs_enable_color: fn(bool, bool, bool, bool);
+    gs_enable_stencil_test: fn(bool);
+    gs_stencil_function: fn(u32, u32);
+    gs_stencil_op: fn(u32, u32, u32, u32);
     gs_get_cull_mode: fn() -> u32;
     gs_set_cull_mode: fn(u32);
     gs_enable_blending: fn(bool);

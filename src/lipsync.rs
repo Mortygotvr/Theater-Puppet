@@ -676,7 +676,7 @@ pub fn discord_status() -> String {
     }
     let name = d.source.trim();
     if name.is_empty() {
-        return "no sound source picked: mouths only flap while their person talks".into();
+        return "no audio source picked: mouths only flap while their person talks".into();
     }
     if ATTACHED[EAR_DISCORD].load(std::sync::atomic::Ordering::Acquire) == 0 {
         return format!("no source called \"{name}\" in OBS");
@@ -694,6 +694,24 @@ pub const VOICE_NONE: &str = "none";
 pub const VOICE_DISCORD: &str = "discord:";
 /// A Character moved by a friend (link.rs): their own microphone's mouth
 pub const VOICE_LINK: &str = "link";
+
+/// An avatar's lip sync type (its source's 🎤 Voice): "" as the 🎤
+/// Microphone tab says, "vrm" or "arkit" vowels, "jaw" the jaw only
+pub const LIPS_VRM: &str = "vrm";
+pub const LIPS_ARKIT: &str = "arkit";
+pub const LIPS_JAW: &str = "jaw";
+
+/// A mouth as an avatar's lip sync type makes it
+pub fn lip_type(mut mouth: Mouth, lips: &str) -> Mouth {
+    match lips {
+        LIPS_VRM => mouth.shapes = Shapes::Vrm,
+        LIPS_ARKIT => mouth.shapes = Shapes::Arkit,
+        // (its A, the open jaw: Fcl_MTH_A, or ARKit's jawOpen)
+        LIPS_JAW => mouth.vowels = [1.0, 0.0, 0.0, 0.0, 0.0],
+        _ => {}
+    }
+    mouth
+}
 
 /// A mouth this open with these vowels, in the shapes and mode of this
 /// PC's microphone settings (a friend's mouth, sent: link.rs)

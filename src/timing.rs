@@ -52,14 +52,21 @@ fn timers() -> Option<Timers> {
     })
 }
 
-/// A frame's GPU measure in flight: its range (the clock) and its timer
+/// A frame's GPU measure in flight: its range (the clock) and its timer,
+/// and its parts' timers (gpu)
 struct Pending {
     range: Ptr,
     timer: Ptr,
+    sections: Vec<(&'static str, Ptr)>,
 }
 
 // Graphics objects, used on OBS's graphics thread only
 unsafe impl Send for Pending {}
+
+/// A spare timer (a graphics object, as Pending)
+struct Spare(Ptr);
+
+unsafe impl Send for Spare {}
 
 #[derive(Default)]
 struct State {
@@ -75,6 +82,45 @@ struct State {
     spare: Vec<Pending>,
     /// Parts of the tick and the render, by name (section): their time
     sections: Vec<(&'static str, Duration)>,
+    /// A render is being measured (between begin_render and end_render)
+    open: bool,
+    /// Spare timers for the parts (reused, as the pairs)
+    spare_timers: Vec<Spare>,
+    /// The parts' GPU time by name (ns, summed over gpu_frames)
+    gpu_sections: Vec<(&'static str, f64)>,
+}
+
+/// A part of the render measured on the GPU until dropped (gpu)
+pub struct GpuSection(Option<Ptr>);
+
+impl Drop for GpuSection {
+    fn drop(&mut self) {
+        if let (Some(timer), Some(t)) = (self.0, TIMERS.get().and_then(|t| t.as_ref())) {
+            unsafe { (t.end)(timer) };
+        }
+    }
+}
+
+/// Measures part `name` of the render on the GPU, until what this gives is
+/// dropped (written with the averages: "GPU of which"). Graphics thread.
+pub fn gpu(name: &'static str) -> GpuSection {
+    let Some(t) = TIMERS.get().and_then(|t| t.as_ref()) else { return GpuSection(None) };
+    with(|s| {
+        if !s.open {
+            return GpuSection(None);
+        }
+        let timer = s.spare_timers.pop().map(|Spare(t)| t).unwrap_or_else(|| unsafe { (t.create)() });
+        if timer.is_null() {
+            return GpuSection(None);
+        }
+        let Some(frame) = s.pending.last_mut() else {
+            s.spare_timers.push(Spare(timer));
+            return GpuSection(None);
+        };
+        unsafe { (t.begin)(timer) };
+        frame.sections.push((name, timer));
+        GpuSection(Some(timer))
+    })
 }
 
 /// Part `name` of a tick or a render took `d` (written with the averages)
@@ -103,13 +149,14 @@ pub fn begin_render() -> Option<Instant> {
     let t = TIMERS.get_or_init(timers).as_ref();
     if let Some(t) = t {
         with(|s| {
-            let pair = s.spare.pop().unwrap_or_else(|| unsafe { Pending { range: (t.range_create)(), timer: (t.create)() } });
+            let pair = s.spare.pop().unwrap_or_else(|| unsafe { Pending { range: (t.range_create)(), timer: (t.create)(), sections: Vec::new() } });
             if !pair.range.is_null() && !pair.timer.is_null() {
                 unsafe {
                     (t.range_begin)(pair.range);
                     (t.begin)(pair.timer);
                 }
                 s.pending.push(pair);
+                s.open = true;
             }
         });
     }
@@ -124,12 +171,13 @@ pub fn end_render(started: Option<Instant>) {
     with(|s| {
         s.render += started.elapsed();
         s.frames += 1;
-        if let (Some(t), Some(last)) = (t, s.pending.last()) {
+        if let (Some(t), Some(last), true) = (t, s.pending.last(), s.open) {
             unsafe {
                 (t.end)(last.timer);
                 (t.range_end)(last.range);
             }
         }
+        s.open = false;
         // The GPU's measures of earlier frames, once ready (in order)
         if let Some(t) = t {
             while let Some(first) = s.pending.first() {
@@ -142,11 +190,28 @@ pub fn end_render(started: Option<Instant>) {
                 if !ready {
                     break;
                 }
+                // Its parts, ready with it (ended before it)
+                let mut parts = Vec::new();
+                for &(name, timer) in &first.sections {
+                    let mut part = 0u64;
+                    if unsafe { (t.data)(timer, &mut part) } {
+                        parts.push((name, part));
+                    }
+                }
                 if !disjoint && frequency > 0 {
                     s.gpu_ns += ticks as f64 * 1e9 / frequency as f64;
                     s.gpu_frames += 1;
+                    for (name, part) in parts {
+                        let ns = part as f64 * 1e9 / frequency as f64;
+                        match s.gpu_sections.iter_mut().find(|(n, _)| *n == name) {
+                            Some((_, sum)) => *sum += ns,
+                            None => s.gpu_sections.push((name, ns)),
+                        }
+                    }
                 }
-                let done = s.pending.remove(0);
+                let mut done = s.pending.remove(0);
+                let timers: Vec<Spare> = done.sections.drain(..).map(|(_, timer)| Spare(timer)).collect();
+                s.spare_timers.extend(timers);
                 s.spare.push(done);
             }
         }
@@ -159,6 +224,12 @@ pub fn end_render(started: Option<Instant>) {
                 let parts: Vec<String> = s.sections.iter().map(|(n, d)| format!("{n} {:.2}", ms(*d))).collect();
                 crate::log(&format!("[Puppet] ⏱    of which (ms per frame): {}", parts.join(", ")));
                 s.sections.clear();
+            }
+            if !s.gpu_sections.is_empty() && s.gpu_frames > 0 {
+                let frames = s.gpu_frames as f64;
+                let parts: Vec<String> = s.gpu_sections.iter().map(|(n, ns)| format!("{n} {:.2}", ns / 1e6 / frames)).collect();
+                crate::log(&format!("[Puppet] ⏱    GPU of which (ms per frame): {}", parts.join(", ")));
+                s.gpu_sections.clear();
             }
             s.since = Some(Instant::now());
             s.frames = 0;

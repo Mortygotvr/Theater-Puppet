@@ -7,6 +7,13 @@
 //! voice channels' speaking and voice-state events. Carouselle only needs
 //! who starts talking; a mouth also needs who stops (SPEAKING_STOP).
 //!
+//! Who's in the channels (joined, left) Discord only tells a client that's
+//! logged in, as Dischord (repo/Dischord) did: AUTHORIZE (Discord's
+//! Authorize window, clicked once), the code made a key (StreamKit's own
+//! exchange: no secret), the key saved (plugin_config/theater-puppet/
+//! discord_key.txt) and AUTHENTICATE with it each time after. Not authorized,
+//! it still hears who talks.
+//!
 //! The sound itself is the Discord app's, captured in OBS (an Application
 //! Audio Capture of Discord): lipsync.rs hears it. One person talking: their
 //! avatar has that sound's mouth. Several at once: each of theirs a simple
@@ -197,6 +204,8 @@ fn wanted() -> Option<Vec<String>> {
 fn run() {
     while !stopped() {
         let Some(channels) = wanted() else {
+            // (Turned off: asked to authorize again when turned on)
+            NOT_AUTHORIZED.store(false, Ordering::SeqCst);
             set_status(false, "off");
             wait(Duration::from_secs(1));
             continue;
@@ -299,6 +308,8 @@ fn listen(channels: &[String]) -> io::Result<()> {
     let ready = pipe.recv()?;
     let me = user_id(&ready["data"]["user"]["id"]);
     with(|s| s.me = me);
+    // Logged in: who's in the channels too (else only who talks)
+    let logged_in = login(&mut pipe)?;
 
     with(|s| {
         s.people.clear();
@@ -312,7 +323,14 @@ fn listen(channels: &[String]) -> io::Result<()> {
         }
         pipe.command("GET_CHANNEL", format!("get_channel_{channel}"), None, args)?;
     }
-    set_status(true, format!("listening to {} channel(s)", channels.len()));
+    set_status(
+        true,
+        if logged_in {
+            format!("listening to {} channel(s)", channels.len())
+        } else {
+            format!("listening to {} channel(s), who talks only: not authorized in Discord (turn 💬 Discord off and on to be asked again)", channels.len())
+        },
+    );
 
     loop {
         if stopped() || wanted().as_deref() != Some(channels) {
@@ -325,6 +343,96 @@ fn listen(channels: &[String]) -> io::Result<()> {
         let message = pipe.recv()?;
         with(|s| handle(s, &message));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Logging in (as Dischord, repo/Dischord, with StreamKit's exchange)
+
+/// The scopes StreamKit's overlay asks for (its voice widget lists who's in a channel)
+const SCOPES: [&str; 3] = ["rpc", "messages.read", "rpc.notifications.read"];
+/// StreamKit's exchange: an Authorize code made a key
+const TOKEN_URL: &str = "https://streamkit.discord.com/overlay/token";
+/// Asked and not authorized (declined, or the exchange failed): not asked
+/// again until 💬 Discord is turned off and on (no window popping up every few seconds)
+static NOT_AUTHORIZED: AtomicBool = AtomicBool::new(false);
+
+fn key_file() -> std::path::PathBuf {
+    crate::config_dir().join("discord_key.txt")
+}
+
+/// Logs in with the saved key, or asks Discord (its Authorize window) once:
+/// whether logged in
+fn login(pipe: &mut Pipe) -> io::Result<bool> {
+    if let Some(key) = std::fs::read_to_string(key_file()).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        if authenticate(pipe, &key)? {
+            return Ok(true);
+        }
+        // (Expired or withdrawn: asked again)
+        let _ = std::fs::remove_file(key_file());
+    }
+    if NOT_AUTHORIZED.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    set_status(false, "click Authorize in the Discord app (once: lets Puppet see who's in the channels)");
+    pipe.command("AUTHORIZE", "authorize".into(), None, json!({ "client_id": CLIENT_ID, "scopes": SCOPES }))?;
+    let answer = reply(pipe, "authorize")?;
+    let Some(code) = answer["data"]["code"].as_str().filter(|_| answer["evt"] != "ERROR") else {
+        crate::log(&format!("[Puppet] Discord: not authorized ({})", answer["data"]["message"].as_str().unwrap_or("declined")));
+        NOT_AUTHORIZED.store(true, Ordering::SeqCst);
+        return Ok(false);
+    };
+    let key = match exchange(code) {
+        Ok(k) => k,
+        Err(e) => {
+            crate::log(&format!("[Puppet] Discord: couldn't make the key: {e}"));
+            NOT_AUTHORIZED.store(true, Ordering::SeqCst);
+            return Ok(false);
+        }
+    };
+    let _ = std::fs::write(key_file(), &key);
+    let ok = authenticate(pipe, &key)?;
+    if !ok {
+        NOT_AUTHORIZED.store(true, Ordering::SeqCst);
+    }
+    Ok(ok)
+}
+
+/// AUTHENTICATE with a key: whether Discord took it
+fn authenticate(pipe: &mut Pipe, key: &str) -> io::Result<bool> {
+    pipe.command("AUTHENTICATE", "authenticate".into(), None, json!({ "access_token": key }))?;
+    let answer = reply(pipe, "authenticate")?;
+    let ok = answer["evt"] != "ERROR";
+    crate::log(if ok { "[Puppet] Discord: logged in" } else { "[Puppet] Discord: the saved key was refused" });
+    Ok(ok)
+}
+
+/// The answer to the command sent with `nonce` (others before it let go)
+fn reply(pipe: &mut Pipe, nonce: &str) -> io::Result<Value> {
+    loop {
+        let m = pipe.recv()?;
+        if m["nonce"].as_str() == Some(nonce) {
+            return Ok(m);
+        }
+    }
+}
+
+/// An Authorize code made a key, at StreamKit's exchange (through curl.exe,
+/// the code given on its input, not its command line)
+fn exchange(code: &str) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(["-s", "--max-time", "20", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-", TOKEN_URL]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("couldn't run curl.exe: {e}"))?;
+    child.stdin.take().ok_or("no input")?.write_all(json!({ "code": code }).to_string().as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "StreamKit's answer isn't what Puppet expects".to_string())?;
+    v["access_token"].as_str().map(str::to_string).ok_or_else(|| "StreamKit gave no key".to_string())
 }
 
 fn user_id(value: &Value) -> Option<String> {

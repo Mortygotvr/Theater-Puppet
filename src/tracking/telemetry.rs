@@ -13,7 +13,8 @@
 //! port 7501, 376 bytes: u32 hand (0 left, 1 right) | 31 x (3 x f32): SteamVR's hand skeleton's joints
 //! port 7502, 40 bytes:  u32 1 (version) | u32 eyes seen (0 / 1) | 2 x (3 x f32): each eye's gaze
 //!   | 2 x f32: each lid, 0 closed, 0.75 open at rest, 1 wide (left, then right)
-//!   (asked with 0x01 0x02: 48 bytes, u32 2, and at the end 2 x f32: each eye's squint)
+//!   (asked with 0x01 0x02: 48 bytes, u32 2, and at the end 2 x f32: each eye's squint; the ask goes on with
+//!   2 x f32, big-endian: the iris shown above and below its middle when normally open, pixels, for Theater Frame)
 //! ```
 //!
 //! Theater Frame (on a Steam Frame itself) sends all three; VRtoUnity, on
@@ -105,9 +106,9 @@ const EYES_PORT_OFFSET: u16 = 2;
 /// How far an eye turns, degrees, for a whole eyeLook shape
 const LOOK_FULL: f32 = 45.0;
 
-/// An eye packet: the eyes' shapes (`tracking::ARKIT`'s first 14); None:
-/// not one, or the eyes aren't seen (the headset off)
-fn parse_eyes(packet: &[u8]) -> Option<[f32; super::EYE_SHAPES]> {
+/// An eye packet: the eyes' shapes (`tracking::ARKIT`'s first 14), the gaze fitted to the one wearing the headset by
+/// `c`'s sliders; None: not one, or the eyes aren't seen (the headset off)
+fn parse_eyes(packet: &[u8], c: &super::config::Config) -> Option<[f32; super::EYE_SHAPES]> {
     let values = match (packet.len(), packet.get(..8)?) {
         (40, [0, 0, 0, 1, 0, 0, 0, 1]) => 8,
         (48, [0, 0, 0, 2, 0, 0, 0, 1]) => 10,
@@ -121,15 +122,22 @@ fn parse_eyes(packet: &[u8]) -> Option<[f32; super::EYE_SHAPES]> {
     for (eye, shapes) in out.chunks_exact_mut(super::EYE_SHAPES / 2).enumerate() {
         // From the head: X right, Y up, -Z ahead
         let [x, y, z] = [v[eye * 3], v[eye * 3 + 1], v[eye * 3 + 2]];
-        let right = x.atan2(-z).to_degrees() / LOOK_FULL;
-        let up = y.atan2(x.hypot(z)).to_degrees() / LOOK_FULL;
+        let right = (x.atan2(-z).to_degrees() + c.telemetry_gaze_right) * c.telemetry_gaze_strength / LOOK_FULL;
+        let up = (y.atan2(x.hypot(z)).to_degrees() + c.telemetry_gaze_up) * c.telemetry_gaze_strength / LOOK_FULL;
         // In is toward the nose: the left eye's right
         let inward = if eye == 0 { right } else { -right };
-        let lid = v[6 + eye];
+        let (lid, squint) = (v[6 + eye], v[8 + eye]);
         // ARKIT's order: blink, look down, in, out, up, squint, wide
-        shapes.copy_from_slice(&[1.0 - lid / 0.75, -up, inward, -inward, up, v[8 + eye], (lid - 0.75) / 0.25].map(|v| v.clamp(0.0, 1.0)));
+        shapes.copy_from_slice(&[1.0 - lid / 0.75, -up, inward, -inward, up, squint, (lid - 0.75) / 0.25].map(|v| v.clamp(0.0, 1.0)));
     }
     Some(out)
+}
+
+/// What asks Theater Frame for the eyes: version 2, and the iris shown when normally open (the sliders)
+fn eyes_ask(c: &super::config::Config) -> Vec<u8> {
+    let mut ask = vec![1, 2];
+    [c.telemetry_iris_above, c.telemetry_iris_below].iter().for_each(|v| ask.extend(v.clamp(1.0, 99.0).to_be_bytes()));
+    ask
 }
 
 /// A pose packet: (role, pose)
@@ -225,13 +233,20 @@ pub fn restart(config: &Config) {
         let mut strapped: [Option<Strapped>; 3] = [None; 3];
         let mut fingers: [Option<([f32; 5], Instant)>; 2] = [None, None];
         let mut received = false;
+        let mut asked = Vec::new();
+        let (mut c, mut read) = (super::config::get(), Instant::now());
         let mut buf = [0u8; 512];
         while alive() {
-            if pinged.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            // The settings, read again now and then; at once when the iris sliders move
+            if read.elapsed() > Duration::from_millis(100) {
+                (c, read) = (super::config::get(), Instant::now());
+            }
+            let ask = eyes_ask(&c);
+            if pinged.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) || ask != asked {
                 let _ = poses.send_to(&[1], (ip.as_str(), pose_port));
                 let _ = skeletons.send_to(&[1], (ip.as_str(), skeleton_port));
-                let _ = eyes.send_to(&[1, 2], (ip.as_str(), eyes_port));
-                pinged = Some(Instant::now());
+                let _ = eyes.send_to(&ask, (ip.as_str(), eyes_port));
+                (pinged, asked) = (Some(Instant::now()), ask);
             }
             let mut headset = None;
             let mut got = false;
@@ -253,7 +268,7 @@ pub fn restart(config: &Config) {
             }
             while let Ok((len, _)) = eyes.recv_from(&mut buf) {
                 got = true;
-                if let Some(shapes) = parse_eyes(&buf[..len]) {
+                if let Some(shapes) = parse_eyes(&buf[..len], &c) {
                     eyes_seen = Some(Instant::now());
                     super::set_eyes(Source::Telemetry, shapes);
                 }
@@ -392,6 +407,7 @@ mod tests {
             p
         };
         let (s, c) = 15f32.to_radians().sin_cos();
+        let parse_eyes = |p: &[u8]| parse_eyes(p, &Default::default());
         // Both 15 degrees to the user's right; the left lid closed, the right wide
         let e = parse_eyes(&packet(1, [s, 0.0, -c, s, 0.0, -c, 0.0, 1.0])).unwrap();
         let at = |name: &str| e[super::super::arkit_index(name).unwrap()];
@@ -410,6 +426,25 @@ mod tests {
         let e = parse_eyes(&p).unwrap();
         assert_eq!((e[5], e[12]), (0.25, 0.5));
         assert!(parse_eyes(&[0; 12]).is_none());
+    }
+
+    /// The gaze sliders: where straight ahead is and how far the gaze turns
+    #[test]
+    fn the_eyes_fitted_by_the_sliders() {
+        let mut p = 2u32.to_be_bytes().to_vec();
+        p.extend(1u32.to_be_bytes());
+        let (s, c) = 10f32.to_radians().sin_cos();
+        // Both 10 degrees down, the lids at rest, a small squint
+        [0.0, -s, -c, 0.0, -s, -c, 0.75, 0.75, 0.2, 0.2].iter().for_each(|v: &f32| p.extend(v.to_be_bytes()));
+        let fit = super::super::config::Config { telemetry_gaze_up: 10.0, telemetry_gaze_right: 15.0, telemetry_gaze_strength: 2.0, ..Default::default() };
+        let e = parse_eyes(&p, &fit).unwrap();
+        let at = |name: &str| e[super::super::arkit_index(name).unwrap()];
+        assert!(at("eyeBlinkLeft").abs() < 1e-3 && (at("eyeSquintRight") - 0.2).abs() < 1e-3, "{e:?}");
+        // The iris sliders go to Theater Frame
+        let ask = eyes_ask(&super::super::config::Config { telemetry_iris_above: 30.0, telemetry_iris_below: 15.0, ..Default::default() });
+        assert_eq!((&ask[..2], f32::from_be_bytes(ask[2..6].try_into().unwrap()), f32::from_be_bytes(ask[6..10].try_into().unwrap())), (&[1u8, 2][..], 30.0, 15.0));
+        assert!(at("eyeLookUpLeft").abs() < 1e-3 && at("eyeLookDownLeft").abs() < 1e-3, "straight ahead now: {e:?}");
+        assert!((at("eyeLookInLeft") - 30.0 / 45.0).abs() < 1e-3 && (at("eyeLookOutRight") - 30.0 / 45.0).abs() < 1e-3, "{e:?}");
     }
 
     #[test]

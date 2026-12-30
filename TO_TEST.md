@@ -3,7 +3,23 @@
 What's built but not yet tried live, newest first. Tick it (or tell Claude
 what went wrong) and it comes off the list.
 
-## ⚡ Lighter Puppet (the GPU skins the avatars)
+## ⚡ Lighter Puppet (the GPU skins the avatars, each pixel worked out once)
+- [ ] Nothing looks different, close up too: hair over the face, layered
+      clothes, lashes and other cut-out parts, the glass dome, where two
+      parts touch. (Each pixel's nearest surface is found first now, then
+      only that one is coloured.)
+- [ ] Every "Use the picture as" look (mirror, light, cel, flat, cartoon,
+      rim, streaks) looks as before.
+- [ ] Pencil's Relief (normal maps drawn in ink), 8-Bit's big pixels and
+      Toon's outline look as before.
+- [ ] A Character or an Also draw GLB fading out and in: it dissolves as before.
+- [ ] The desk, the gamepad and the jar's parts sit where they belong and
+      move with the hands. (A model's bones go to the GPU once for all its
+      parts now.)
+- [ ] TAA, and a Theater Scene filter on the Puppet, still work.
+- [ ] theater_puppet.log has a "GPU of which" line: each pass's time. With
+      the three Characters at supersampling 4: GPU about 4.5 ms a frame (it
+      was about 10.5), render about 1.2 ms.
 - [ ] The avatar, its Also draw GLBs and its Characters look and move as
       before: arms, fingers, hair swinging, the face's shape keys (blinks,
       mouth, ARKit), the outline, a liquid in a jar.
@@ -81,8 +97,12 @@ Set up once: put `meeting-point/Code.gs` on Google Drive as described in
 - [ ] An avatar's 🎤 Voice: "💬 Discord: the user number below" and a
       friend's number (Copy User ID). The box under it says they're in the
       call. Their mouth moves only while they talk. With an Application Audio
-      Capture of Discord as "Discord's sound", it follows their voice with
+      Capture of Discord as its "Audio source", it follows their voice with
       vowels.
+- [ ] 🎤 Voice → "Lip sync type": VRM vowels on a VRoid model, ARKit
+      vowels on an ARKit model (its mouth makes the vowels), "Open jaw
+      only" just opens and shuts. "As the 🎤 Microphone tab" follows that
+      tab's Vowel shapes.
 - [ ] Two talk at once: both jaws flap (or stay open, as set). Nobody
       else's moves.
 - [ ] The first word isn't missed: how quickly Discord says who started.

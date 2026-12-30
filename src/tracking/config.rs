@@ -132,6 +132,15 @@ pub struct Config {
     pub telemetry_scale: f32,
     /// How much the brows follow the headset's eyes (it covers the real ones); 0: not at all
     pub telemetry_brows: f32,
+    /// The headset's eyes fitted to the one wearing it (Theater Frame measures them, these go to it): how many pixels
+    /// of the iris show above its middle, and below it, with the eyes normally open
+    pub telemetry_iris_above: f32,
+    pub telemetry_iris_below: f32,
+    /// ...where straight ahead is: the gaze turned this many degrees right and up, both eyes alike
+    pub telemetry_gaze_right: f32,
+    pub telemetry_gaze_up: f32,
+    /// ...and then turned this many times as far (1 = as sent)
+    pub telemetry_gaze_strength: f32,
     /// How much of what VR telemetry and SteamVR track the avatar copies, part by part
     pub telemetry_feel: VrFeel,
     pub steamvr_feel: VrFeel,
@@ -186,6 +195,11 @@ impl Default for Config {
             telemetry: Phone { enabled: false, ip: String::new(), port: super::telemetry::POSE_PORT },
             telemetry_scale: 1.0,
             telemetry_brows: 0.6,
+            telemetry_iris_above: 24.0,
+            telemetry_iris_below: 19.8,
+            telemetry_gaze_right: 0.0,
+            telemetry_gaze_up: 0.0,
+            telemetry_gaze_strength: 1.0,
             telemetry_feel: VrFeel::default(),
             steamvr_feel: VrFeel::default(),
             leap: false,
@@ -256,7 +270,7 @@ impl Default for VrFeel {
 }
 
 fn without_live(c: &Config) -> Config {
-    Config { ifacialmocap_remove_smile: 0.0, leap_height: 0.0, leap_forward: 0.0, telemetry_scale: 0.0, telemetry_brows: 0.0, telemetry_feel: VrFeel::default(), steamvr_feel: VrFeel::default(), mirror: false, head_strength: 0.0, head_nod: 0.0, spine_lean: 0.0, torso_follow: 0.0, smoothing: 0.0, ..c.clone() }
+    Config { ifacialmocap_remove_smile: 0.0, leap_height: 0.0, leap_forward: 0.0, telemetry_scale: 0.0, telemetry_brows: 0.0, telemetry_iris_above: 0.0, telemetry_iris_below: 0.0, telemetry_gaze_right: 0.0, telemetry_gaze_up: 0.0, telemetry_gaze_strength: 0.0, telemetry_feel: VrFeel::default(), steamvr_feel: VrFeel::default(), mirror: false, head_strength: 0.0, head_nod: 0.0, spine_lean: 0.0, torso_follow: 0.0, smoothing: 0.0, ..c.clone() }
 }
 
 /// New settings: kept, saved, and the inputs whose own settings changed
