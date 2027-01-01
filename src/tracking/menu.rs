@@ -18,7 +18,14 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// (No DLLs but on Windows)
+#[cfg(not(target_os = "windows"))]
+pub(super) fn function<T>(_lib: &str, _name: &CStr) -> Option<T> {
+    None
+}
+
 /// `name` from the loaded DLL `lib`, as the function pointer type `T`
+#[cfg(target_os = "windows")]
 pub(super) fn function<T>(lib: &str, name: &CStr) -> Option<T> {
     let module = unsafe { GetModuleHandleW(wide(lib).as_ptr()) };
     if module.is_null() {

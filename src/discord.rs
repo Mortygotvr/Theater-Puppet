@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawHandle;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -222,6 +223,7 @@ fn run() {
     set_status(false, "stopped");
 }
 
+#[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn PeekNamedPipe(pipe: *mut c_void, buffer: *mut c_void, buffer_size: u32, bytes_read: *mut u32, total_available: *mut u32, left_this_message: *mut u32) -> i32;
@@ -257,6 +259,13 @@ impl Pipe {
         self.send(OP_FRAME, &payload)
     }
 
+    /// (Discord's pipe is Windows' only: elsewhere, nothing ever comes)
+    #[cfg(not(target_os = "windows"))]
+    fn available(&self) -> io::Result<u32> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Discord's pipe is on Windows only"))
+    }
+
+    #[cfg(target_os = "windows")]
     fn available(&self) -> io::Result<u32> {
         let mut available = 0u32;
         let ok = unsafe { PeekNamedPipe(self.0.as_raw_handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut available, std::ptr::null_mut()) };

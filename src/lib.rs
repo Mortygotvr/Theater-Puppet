@@ -2,6 +2,10 @@
 //! (a GLB in the Theater convention: Mixamo bones, spring_ chains, ARKit
 //! shape keys, Color<N> slots). This first version draws it at rest.
 
+// Built for another system (Theater Puppet Phone's Android app): the
+// Windows-only parts (DLLs, Discord's pipe, the firewall) are left unused
+#![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports, unused_variables))]
+
 pub mod animation;
 pub mod avatar_script;
 pub mod blocks;

@@ -440,6 +440,7 @@ pub fn restart(config: &Config) {
         wait(1);
         // The camera's number: its place among the PC's cameras (OBS's
         // camera source may not be loaded yet when OBS starts)
+        #[cfg(target_os = "windows")]
         unsafe { CoInitializeEx(std::ptr::null_mut(), 0) };
         let mut index = None;
         for _ in 0..30 {

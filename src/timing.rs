@@ -31,6 +31,12 @@ struct Timers {
     range_data: unsafe extern "C" fn(Ptr, *mut bool, *mut u64) -> bool,
 }
 
+#[cfg(not(target_os = "windows"))]
+fn timers() -> Option<Timers> {
+    None
+}
+
+#[cfg(target_os = "windows")]
 fn timers() -> Option<Timers> {
     let module = unsafe { GetModuleHandleW("obs.dll\0".encode_utf16().collect::<Vec<u16>>().as_ptr()) };
     if module.is_null() {

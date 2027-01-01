@@ -25,6 +25,18 @@ impl Library {
         paths.iter().find_map(|p| Some((Library::load(p)?, p.clone())))
     }
 
+    /// (No DLLs but on Windows)
+    #[cfg(not(target_os = "windows"))]
+    pub fn load(_path: &Path) -> Option<Library> {
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn function<T>(&self, _name: &CStr) -> Option<T> {
+        None
+    }
+
+    #[cfg(target_os = "windows")]
     pub fn load(path: &Path) -> Option<Library> {
         if !path.is_file() {
             return None;
@@ -35,6 +47,7 @@ impl Library {
     }
 
     /// `name` as the function pointer type `T`
+    #[cfg(target_os = "windows")]
     pub fn function<T>(&self, name: &CStr) -> Option<T> {
         let p = unsafe { GetProcAddress(self.0, name.as_ptr()) };
         (!p.is_null()).then(|| unsafe { std::mem::transmute_copy(&p) })
